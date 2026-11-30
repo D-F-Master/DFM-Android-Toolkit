@@ -111,8 +111,14 @@ class Compiler:
         if stype == "startApp":
             pkg = str(step.get("packageName", "")).strip()
             act = str(step.get("activity", "") or "").strip()
-            # 与 PC 引擎一致：先查安装；am/monkey 输出含 Error 判失败（宿主 exit 常为 0）
-            cmd = f"am start -n {pkg}/{act}" if act else f"monkey -p {pkg} -c android.intent.category.LAUNCHER 1"
+            # 与 PC 引擎一致：先查安装；am 输出含 Error 判失败（宿主 exit 常为 0）。
+            # 无 activity 时解析 LAUNCHER 入口后 am start：monkey 在部分设备 root 下
+            # 自身 FATAL 崩溃注入不可靠（实测 rk3568 Android 11）
+            if act:
+                cmd = f"am start -n {pkg}/{act}"
+            else:
+                cmd = (f"am start -n $(cmd package resolve-activity --brief -c "
+                       f"android.intent.category.LAUNCHER {pkg} | tail -1)")
             return (
                 f"if (!installed({_js(pkg)})) throw new Error('设备未安装应用 {pkg}，无法启动');\n"
                 f"  __expectNoError({_js(cmd)});"
@@ -169,8 +175,10 @@ class Compiler:
             cmd = str(step.get("command", "")).strip()
             expect = str(step.get("expectOutput", "") or "")
             fail_on_err = bool(step.get("failOnError"))
-            # PC 端 shell 步骤经 adb shell（非 root），设备端对齐用 root=false
-            lines = [f"var sh = shell({_js(cmd)}, false);"]
+            # PC 端 shell 步骤经 adb shell（shell uid 特权介于应用与 root 之间）；
+            # 设备端非 root uid 下 am/pm 等命令在部分设备直接失败（实测 rk3568
+            # Android 11 am start Permission Denial / pm path exit 1），故用 root
+            lines = [f"var sh = shell({_js(cmd)});"]
             if expect:
                 lines.append(f"if (String(sh.stdout || '').indexOf({_js(expect)}) < 0) "
                              f"throw new Error('Shell 步骤输出未包含 {_js(expect)}：' "
@@ -209,7 +217,8 @@ class Compiler:
         elif kind == "shell":
             cmd = str(step.get("command", "")).strip()
             expected = str(step.get("expected", ""))
-            expr = f"(String(shell({_js(cmd)}, false).stdout || '').indexOf({_js(expected)}) >= 0)"
+            # 默认 root，同 shell 步骤（非 root uid 下部分命令失败）
+            expr = f"(String(shell({_js(cmd)}).stdout || '').indexOf({_js(expected)}) >= 0)"
         elif kind == "time":
             target = str(step.get("targetTime", "")).strip()
             timeout = min(86400, max(1, float(step.get("timeout", 3600) or 3600)))
@@ -401,7 +410,7 @@ function __resolveText(s, seq, round) { // 与 PC 端 _resolve_step_text 同语�
   });
 }
 function __expectNoError(cmd) { // am start 失败经常 exit 0，错误只在输出里
-  var sh = shell(cmd, false);
+  var sh = shell(cmd); // 默认 root：非 root uid 下 am/pm 在部分设备直接失败
   var out = String(sh.stdout || '') + String(sh.stderr || '');
   if (out.indexOf('Error') >= 0) throw new Error(out.split('\n')[0].slice(0, 120));
 }
@@ -410,7 +419,7 @@ function __waitBoot(timeoutSec) { // reboot 后轮询 sys.boot_completed（PC �
   var deadline = Date.now() + timeoutSec * 1000;
   while (Date.now() < deadline) {
     try {
-      var s = shell('getprop sys.boot_completed', false);
+      var s = shell('getprop sys.boot_completed');
       if (String(s.stdout || '').trim() === '1') { dfm.log('设备已重新上线'); return; }
     } catch (e) { /* 重启中 shell 不可用：继续等 */ }
     sleep(2000);

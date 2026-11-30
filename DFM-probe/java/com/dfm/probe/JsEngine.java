@@ -584,7 +584,9 @@ public class JsEngine {
          */
         public static boolean installed(String pkg) throws Exception {
             checkNotEmpty(pkg, "installed package");
-            ShellOut r = shellExec("pm path " + shellQuote(pkg.trim()), false, SHELL_TIMEOUT);
+            // 必须走 root：部分设备（如实测 rk3568 Android 11）非 root uid 执行
+            // `pm path <pkg>` 直接 exit 1 且无任何输出，导致已安装误判为未安装
+            ShellOut r = shellExec("pm path " + shellQuote(pkg.trim()), true, SHELL_TIMEOUT);
             return r.exit == 0 && !r.stdout.trim().isEmpty();
         }
 
@@ -745,9 +747,12 @@ public class JsEngine {
             }
         }
 
-        /** 执行 shell 命令并返回 {exit,stdout,stderr}；默认非 root，shell(cmd,true) 以 root 执行。 */
+        /** 执行 shell 命令并返回 {exit,stdout,stderr}；默认 root（探针本身是 root 自动化工具，
+         *  非 root uid 下 am/pm 等命令在部分设备直接失败，实测 rk3568 Android 11），
+         *  shell(cmd, false) 显式以应用 uid 执行。 */
         public static Object shell(String command, Object root) throws Exception {
-            ShellOut r = shellExec(command, root != null && Boolean.TRUE.equals(root), 60);
+            boolean asRoot = root == null || !Boolean.FALSE.equals(root);
+            ShellOut r = shellExec(command, asRoot, 60);
             Scriptable js = Context.getCurrentContext().newObject(currentScope(), "Object");
             js.put("exit", js, r.exit);
             js.put("stdout", js, r.stdout);
@@ -767,16 +772,21 @@ public class JsEngine {
             ShellOut r;
             if (activity != null && !Context.toString(activity).isEmpty()
                     && !"undefined".equals(Context.toString(activity))) {
-                r = shellExec("am start -n " + pkg + "/" + Context.toString(activity), false, SHELL_TIMEOUT);
+                // root 必需：rk3568 Android 11 非 root uid 执行 am 命令 SecurityException（exit 255）
+                r = shellExec("am start -n " + pkg + "/" + Context.toString(activity), true, SHELL_TIMEOUT);
             } else {
-                r = shellExec("monkey -p " + pkg + " -c android.intent.category.LAUNCHER 1", false, SHELL_TIMEOUT);
+                // 先解析 LAUNCHER 入口再 am start：monkey 在部分设备 root 下自身 FATAL 崩溃
+                // （AndroidRuntime FATAL EXCEPTION: main），注入不可靠；resolve-activity 稳定
+                r = shellExec("am start -n $(cmd package resolve-activity --brief -c "
+                        + "android.intent.category.LAUNCHER " + shellQuote(pkg.trim())
+                        + " | tail -1)", true, SHELL_TIMEOUT);
             }
             checkExit(r, "startApp");
         }
 
         public static void stopApp(String pkg) throws Exception {
             checkNotEmpty(pkg, "stopApp package");
-            ShellOut r = shellExec("am force-stop " + pkg, false, SHELL_TIMEOUT);
+            ShellOut r = shellExec("am force-stop " + pkg, true, SHELL_TIMEOUT);
             checkExit(r, "stopApp");
         }
 
