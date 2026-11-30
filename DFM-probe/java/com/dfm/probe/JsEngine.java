@@ -4,6 +4,7 @@ import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.Path;
 import android.util.Log;
 
 import org.json.JSONArray;
@@ -858,7 +859,26 @@ public class JsEngine {
         // ---- 内部实现 ----
 
         private static void gesture(int x1, int y1, int x2, int y2, int durationMs) throws Exception {
-            // 统一走 root input（与 0x10 tap/swipe 完全一致，P2 再切换 dispatchGestureStroke）
+            // 优先无障碍手势 dispatchGestureStroke（API 24+，无需 root、与真人触摸一致）；
+            // 无障碍服务未启用或派发失败时回退 root input（兼容老设备）。
+            DfmAccessibilityService svc = DfmAccessibilityService.instance();
+            if (svc != null) {
+                Path path = new Path();
+                if (x1 == x2 && y1 == y2) {
+                    path.moveTo(x1, y1);
+                } else {
+                    path.moveTo(x1, y1);
+                    path.lineTo(x2, y2);
+                }
+                if (svc.dispatchGestureStroke(path, 0, Math.max(1, durationMs))) {
+                    // dispatchGesture 异步受理：等待手势完成（时长 + 余量），
+                    // 保证脚本节奏与 PC 引擎 input 版一致，也避免连发手势被系统丢弃
+                    Thread.sleep(Math.min(60000, durationMs) + 80);
+                    return;
+                }
+                engineLog(bridge().logsRef, 0, "log", true,
+                        "无障碍手势派发失败，回退 root input");
+            }
             ShellOut r;
             if (x1 == x2 && y1 == y2 && durationMs <= 150) {
                 r = shellExec("input tap " + x1 + " " + y1, true, SHELL_TIMEOUT);
