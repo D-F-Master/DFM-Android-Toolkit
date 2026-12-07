@@ -433,7 +433,14 @@ const scriptOnKeyDown = async (ev: KeyboardEvent) => {
       !scriptSteps.value[idx] ||
       scriptSteps.value[idx].type !== 'input'
     ) {
-      // 没有正在合并的输入步骤 → 记录独立的退格按键步骤
+      // 没有正在合并的输入步骤 → 记录/合并退格按键步骤：
+      // 连续多次退格不堆步骤，追加到最后一个退格步骤的执行次数上（count+1）
+      const last = scriptSteps.value[scriptSteps.value.length - 1]
+      if (last && last.type === 'keyevent' && last.keycode === 67) {
+        last.count = (last.count || 1) + 1
+        showNotification(`已记录第 ${scriptSteps.value.length} 步：${scriptStepLabel(last)}（退格 ×${last.count}）`, 'info')
+        return
+      }
       const step = {
         type: 'keyevent' as const,
         keycode: 67,
