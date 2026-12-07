@@ -162,6 +162,18 @@ const SCRIPT_ADB_STEPS: Array<{ type: string; label: string; icon: string }> = [
   { type: 'screenshot', label: '截图存档', icon: '📸' },
 ]
 
+/** 文本操作类步骤（v2.21）：对设备当前焦点输入框执行无障碍文本操作，无参数 */
+const SCRIPT_INPUT_OPS: Array<{ type: string; label: string; icon: string; title: string }> = [
+  { type: 'clearText', label: '清除输入', icon: '🧽', title: '清空当前焦点输入框内容' },
+  { type: 'selectAllText', label: '全选文本', icon: '☑️', title: '全选当前焦点输入框内容' },
+  { type: 'copyText', label: '复制文本', icon: '📋', title: '复制当前焦点输入框内容（无选区时全选后复制）' },
+  { type: 'cutText', label: '剪切文本', icon: '✂️', title: '剪切当前焦点输入框内容（无选区时全选后剪切）' },
+  { type: 'pasteText', label: '粘贴文本', icon: '📥', title: '把剪贴板内容粘贴到当前焦点输入框' },
+  { type: 'moveCursorHome', label: '光标到行首', icon: '⏮️', title: '移动输入框光标到行首' },
+  { type: 'moveCursorEnd', label: '光标到行尾', icon: '⏭️', title: '移动输入框光标到行尾' },
+  { type: 'deleteEnter', label: '删除前一行', icon: '⏫', title: '删除光标前一行（遇到换行停）' },
+]
+
 // 手势类步骤（手动添加：坐标默认屏幕中心，开启「显示步骤」后在画面上拖动标记调整）
 const SCRIPT_GESTURE_STEPS: Array<{ type: string; label: string; icon: string }> = [
   { type: 'tap', label: '点击', icon: '👆' },
@@ -203,6 +215,7 @@ const SCRIPT_BRANCH_ACTIONS: Array<{ action: string; label: string }> = [
   // 执行左边功能区的某个步骤功能（把该功能当作分支命中后的单步执行）
   ...SCRIPT_GESTURE_STEPS.map((g: any) => ({ action: g.type, label: `执行·${g.label}` })),
   ...SCRIPT_ADB_STEPS.map((a: any) => ({ action: a.type, label: `执行·${a.label}` })),
+  ...SCRIPT_INPUT_OPS.map((a: any) => ({ action: a.type, label: `执行·${a.label}` })),
   { action: 'waitFor', label: '执行·等待组件' },
 ]
 
@@ -400,6 +413,15 @@ const scriptAdbStepDefaults = (type: string): Record<string, any> => {
     case 'wait': return { ms: 1000 }
     case 'shell': return { command: '', timeout: 60 }
     case 'screenshot': return { label: '' }
+    // 文本操作类（v2.21）：无参数，作用于设备当前焦点输入框
+    case 'clearText':
+    case 'selectAllText':
+    case 'copyText':
+    case 'cutText':
+    case 'pasteText':
+    case 'moveCursorHome':
+    case 'moveCursorEnd':
+    case 'deleteEnter': return {}
     default: return {}
   }
 }
@@ -456,6 +478,7 @@ const scriptDrawMarkers = (ctx: CanvasRenderingContext2D) => {
   if (!scriptShowMarkers.value || scriptSteps.value.length === 0) return
 
   const radius = Math.max(18, Math.round(scriptMeta.width / 40))
+
   const fontSize = Math.max(14, Math.round(scriptMeta.width / 45))
 
   // 点开点击/长按/滑动详情页时，画面上单独只显示该步骤的标记（其他步骤不画）
@@ -465,7 +488,7 @@ const scriptDrawMarkers = (ctx: CanvasRenderingContext2D) => {
   scriptSteps.value.forEach((step, idx) => {
     if (focusOnly && idx !== scriptEditingStep.value) return
     // 输入步骤与设备动作步骤没有坐标，画面上不画标记（序号也就不占位）
-    if (step.type === 'input' || step.type === 'condition' || SCRIPT_ADB_STEPS.some(a => a.type === step.type)) return
+    if (isNoCoordStepType(step.type)) return
     const color = SCRIPT_MARKER_COLORS[step.type] || '#4caf50'
     const x = step.x1
     const y = step.y1
@@ -585,6 +608,11 @@ const scriptRedrawMarkers = () => {
 // 标记命中半径（与绘制半径一致，另加一点余量便于点中）
 const scriptMarkerHitRadius = () => Math.max(18, Math.round(scriptMeta.width / 40))
 
+// 无坐标步骤类型（输入/判断/设备动作/文本操作）：画面上不画标记、不参与命中
+const isNoCoordStepType = (t: string) =>
+  t === 'input' || t === 'condition' ||
+  SCRIPT_ADB_STEPS.some(a => a.type === t) || SCRIPT_INPUT_OPS.some(a => a.type === t)
+
 // 命中检测：找出点 (x, y) 命中的标记
 // 滑动步骤有两个可拖动点（起点/终点），后添加的优先命中
 const scriptHitTest = (x: number, y: number): { stepIndex: number; part: 'start' | 'end' } | null => {
@@ -596,7 +624,7 @@ const scriptHitTest = (x: number, y: number): { stepIndex: number; part: 'start'
   for (let idx = scriptSteps.value.length - 1; idx >= 0; idx--) {
     const step = scriptSteps.value[idx]
     // 输入步骤与设备动作步骤没有坐标，不参与命中
-    if (step.type === 'input' || step.type === 'condition' || SCRIPT_ADB_STEPS.some(a => a.type === step.type)) continue
+    if (isNoCoordStepType(step.type)) continue
     const d1 = Math.hypot(x - step.x1, y - step.y1)
     if (d1 <= tolerance) return { stepIndex: idx, part: 'start' }
     if (step.type === 'swipe' && typeof step.x2 === 'number' && typeof step.y2 === 'number') {
@@ -2382,6 +2410,17 @@ onUnmounted(() => {
                             :key="a.type"
                             class="script-add-btn"
                             :disabled="scriptRunning"
+                            @click="addScriptAdbStep(a.type)"
+                          >{{ a.icon }} {{ a.label }}</button>
+                        </div>
+                        <div class="script-add-row">
+                          <span class="script-add-label">文本操作</span>
+                          <button
+                            v-for="a in SCRIPT_INPUT_OPS"
+                            :key="a.type"
+                            class="script-add-btn"
+                            :disabled="scriptRunning"
+                            :title="a.title"
                             @click="addScriptAdbStep(a.type)"
                           >{{ a.icon }} {{ a.label }}</button>
                         </div>

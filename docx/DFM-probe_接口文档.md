@@ -91,6 +91,12 @@
 > （滑出屏外的语义即滑到边缘），`Path` 构建仍失败时回退 root `input`。③ 404 报错
 > 附前台标识——`0x0D` 找不到节点/容器/序号越界的 404 文案末尾追加
 > `（当前前台: <topActivity>）`，一眼看出点的时候界面不在目标页。
+> v2.21 新增 `0x15` 文本操作（见 `3.13`）：对当前焦点输入框执行无障碍文本操作
+> （清除/全选/复制/剪切/粘贴/光标到行首/行尾/删前一行），解决纯 keyevent 无法
+> 合成 Ctrl/Shift 选区操作的问题（Android 9/11 `input` 无 keycombination）。
+> 注意：部分 ROM 的自定义输入框不支持 `ACTION_SET_SELECTION`/`CUT`/`COPY`
+> （实测 ztl 自定义 EditText），设备端自动回退 `ACTION_SET_TEXT` 重写（清除/删除类）；
+> WebView 网页输入框（chromium 虚拟节点）普遍不支持这些 ACTION，操作会失败。
 
 ---
 
@@ -244,6 +250,7 @@ ACK 帧为 `AA 55 <同帧序> 00 00 06 <crc_lo> <crc_hi>`（空数据区，`Prob
 | ~~`0x10`~~ | ~~CMD_SCRIPT_RUN~~ | — | — | **v2.14 已退役**：旧 JSON 脚本引擎删除（方案3 §5），JS 脚本统一用 `0x13` 执行；设备端收到回 `unknown cmd: 0x10` |
 | `0x13` | CMD_SCRIPT_RUN_JS | PC→设备 | `{"script":"名字","repeat":N}` | Rhino 执行已导入 JS 脚本（方案3，唯一执行入口）；应答帧 `0x93`，`data` 为 `{script,ok,error,summary,logs,truncated}`（见「3.12」） |
 | `0x14` | CMD_SCRIPT_STOP | PC→设备 | `{}` | v2.13 新增：停止正在执行的 JS 脚本，幂等；应答帧 `0x94`，`data` 为 `{stopping,wasRunning,forceAbandoned}`（见「3.12」） |
+| `0x15` | CMD_TEXT_OP | PC→设备 | `{"op":"clear|selectAll|copy|cut|paste|moveHome|moveEnd|deleteEnter"}` | v2.21 新增：对当前焦点输入框执行无障碍文本操作（找不到焦点输入框回退活动窗口第一个可编辑节点）；应答帧 `0x95`，`data` 为 `{op,applied,textLength,text}`（见「3.13」） |
 | `0x80` | CMD_HEARTBEAT_RESPONSE | 设备→PC | 统一信封 | 由 `0x00 \| 0x80` 得到；通知类，不要求 ACK |
 | `0x81` | CMD_TTS_RESPONSE | 设备→PC | 统一信封 | 由 `0x01 \| 0x80` 得到；通知类，不要求 ACK |
 | `0x82` | CMD_DEVICE_INFO_RESPONSE | 设备→PC | 统一信封 | 由 `0x02 \| 0x80` 得到；通知类，不要求 ACK |
@@ -262,6 +269,7 @@ ACK 帧为 `AA 55 <同帧序> 00 00 06 <crc_lo> <crc_hi>`（空数据区，`Prob
 | `0x90` | CMD_SCRIPT_RUN_RESPONSE | 设备→PC | 统一信封 | 由 `0x10 \| 0x80` 得到；**0x10 已于 v2.14 退役，此响应帧不再出现** |
 | `0x93` | CMD_SCRIPT_RUN_JS_RESPONSE | 设备→PC | 统一信封 | 由 `0x13 \| 0x80` 得到；通知类，不要求 ACK |
 | `0x94` | CMD_SCRIPT_STOP_RESPONSE | 设备→PC | 统一信封 | 由 `0x14 \| 0x80` 得到；通知类，不要求 ACK |
+| `0x95` | CMD_TEXT_OP_RESPONSE | 设备→PC | 统一信封 | 由 `0x15 \| 0x80` 得到；通知类，不要求 ACK |
 | `0xFF` | CMD_ERROR | 设备→PC | 统一信封 `{"code":400,"message":"unknown cmd: 0x..","data":null}` | 仅未知命令字；业务异常仍走 `cmd \| 0x80` 响应帧（信封内 `code:500`）；通知类，不要求 ACK |
 
 > 表中「统一信封」指 `{"code":200,"message":"success","data":{...}}`，失败为
@@ -1055,7 +1063,7 @@ PC 轮询此命令字即实现「打开串口持续读」；**应答顺序** `AC
 脚本步骤与「判断」条件（accClick/accExists）均支持 `withinId`（容器）与 `index`（命中序号）配置项
 （前端 TabScript.vue 配置行「容器ID」「命中序号」；v2.18 起命中序号为文本输入，支持整数、
 整数字符串或 `{执行次数}` 等关键字，非法值回退 `0`）；设备端 JS 引擎宿主函数
-`accClick({id,text,desc,withinId,index})` 同步支持（`accExists` 支持 `withinId`；v2.18 起
+`accClick({id,text,desc,withinId,index})` · `textOp("clear|selectAll|copy|cut|paste|moveHome|moveEnd|deleteEnter")` · `insertText("cursor|home|end", 文本)`（均 v2.21） 同步支持（`accExists` 支持 `withinId`；v2.18 起
 `index` 亦支持关键字文本，运行期展开），执行结果含 `matchCount` 可供 `dfm.log` 输出歧义提示。
 
 ### 3.11 设备端脚本包 `0x0E` / `0x0F`（v2.14：仅 JS 引擎，旧 JSON 引擎已退役）
@@ -1294,6 +1302,45 @@ canonical path 校验防路径穿越（Zip Slip）；解压后缺 `script.js` �
 - **Rhino 资源**: `org/mozilla/javascript/resources/*.properties`（本地化错误消息）随
   APK 根打包；缺失时 Rhino 回退英文默认消息。
 
+### 3.13 文本操作 `0x15`（v2.21）
+
+对**当前焦点输入框**执行无障碍文本操作，替代纯 `keyevent` 无法完成的选区类编辑
+（Android 9/11 的 `input` 命令不支持组合键，无法合成 Ctrl+A/C/V）。
+
+- **请求**: `{"op":"..."}`，op 取值：
+
+| op | 语义 | 实现 |
+| --- | --- | --- |
+| `clear` | 清空输入框 | 逐字符 SET_SELECTION+CUT 循环（guard `maxBackspace`，默认 300），仍剩文本时回退 `ACTION_SET_TEXT("")` |
+| `selectAll` | 全选 | `ACTION_SET_SELECTION(0,len)` |
+| `copy` | 复制 | 无选区时先全选，再 `ACTION_COPY` |
+| `cut` | 剪切 | 无选区时先全选，再 `ACTION_CUT` |
+| `paste` | 粘贴 | 剪贴板为空回 `404`；否则 `ACTION_PASTE` |
+| `moveHome` / `moveEnd` | 光标到行首/行尾 | `ACTION_SET_SELECTION(pos,pos)` |
+| `deleteEnter` | 删光标前一行 | 逐字符 CUT 遇换行停；CUT 无效回退 `ACTION_SET_TEXT` 重写 |
+| `backspace` / `deleteAll` | 删光标前一字符 / 删光标前全部 | 逐字符 CUT；CUT 无效回退 `ACTION_SET_TEXT` 重写（内部 op，脚本用 `clear` 即可） |
+| `insert` / `insertHome` / `insertEnd` | 光标处/行首/行尾插入文本 | 借剪贴板通道（写剪贴板→PASTE→恢复），需带 `{"text":"..."}`（JS 宿主 `insertText(where,text)`，PC 端脚本暂无对应步骤） |
+
+- **焦点查找**: 服务 `findFocus(FOCUS_INPUT)` → 无焦点时取活动窗口组件树第一个
+  `isEditable` 节点兜底 → 仍无则 `404 无焦点输入框（请先点击输入框获得焦点）`。
+- **应答**: `data = {"op":...,"applied":true/false,"textLength":N,"text":"操作后文本"}`；
+  操作被输入框拒绝且无法回退时 `500 输入框不支持该操作（…的无障碍 ACTION 返回 false）`。
+- **兼容性注意**:
+  - **WebView 网页输入框**（chromium 虚拟视图节点）普遍不支持
+    `SET_SELECTION/CUT/COPY`，本组操作会失败——网页输入请用 `input` 步骤（注入）。
+  - 部分 ROM 自定义输入框不支持 `SET_SELECTION/CUT/COPY`（实测 ztl 自定义
+    EditText），清除/删除类已自动回退 `ACTION_SET_TEXT` 重写；全选/复制/剪切/光标
+    移动类在这类框上不可用（applied=false 或 500）。
+  - 标准 EditText / 系统输入框全部支持。
+- **JS 宿主**: `textOp("clear")` 等（返回 `data` 对象，失败 `undefined`，
+  与 `accClick` 风格一致）；`insertText("cursor|home|end", "文本")`。
+- **PC 端脚本步骤**（`DFM-service`，见 API 文档 v2.8.5）：`clearText`（清除输入）、
+  `selectAllText`（全选文本）、`copyText`（复制文本）、`cutText`（剪切文本）、
+  `pasteText`（粘贴文本）、`moveCursorHome`（光标到行首）、`moveCursorEnd`
+  （光标到行尾）、`deleteEnter`（删除前一行），映射关系
+  `clearText→clear`、`moveCursorHome→moveHome`、`moveCursorEnd→moveEnd`，其余同名；
+  前端「脚本录制」页新增「文本操作」按钮分类，分支动作同样可选。
+
 
 
 | `code` | 含义 | `data` | 典型 `message` |
@@ -1382,6 +1429,7 @@ canonical path 校验防路径穿越（Zip Slip）；解压后缺 `script.js` �
 | 实机端到端（`0x03` 一次性读取，历史记录） | **通过**：设备 `202600298120` 已 root，`/dev/ttyS1` / `9600`，`ACK (0x06)` → `0x83` 帧序与统一信封正常，两次刷卡读到 9 字节帧并完成 BCC 校验 | `.reasonix/logs/serial_read_real_device.md` |
 | 实机端到端（`0x00` / `0x01` / `0x02`） | **未做**：无剩余设备的对应验证 | 需在有设备时执行 `python pc/probe_test.py --device <deviceId>` 并核对应答信封 |
 | 自定义发送（0x00~0xFF 放行） | 后端 `py_compile` + 端点抽样 0x00~0xFF 放行且透传、越界 cmd 与非对象 data 回 422、65536 字节拒绝、空 deviceId 回 400（28 PASS / 0 FAIL）；前端 `npm run build` 通过 + `sendCustom` 边界与产物字符串检查（35 PASS / 0 FAIL） | `.reasonix/logs/custom_send_verify.py`、`.reasonix/logs/custom_send_verify.log`、`.reasonix/logs/custom_send_frontend_check.js`、`.reasonix/logs/custom_send_frontend_check.log`、`.reasonix/logs/frontend_build_custom_send.log` |
+| 文本操作 `0x15`（v2.21，2026-12-07） | **真机端到端通过**（rk3568 192.168.2.249:5555，ztl.helper WiFiActivity 原生 EditText）：三轮调优后 clear（'abc123'→''）/ backspace（'abc123'→'abc12'）/ deleteAll（→''）/ insertHome（'world'→'>>world'）全过；WebView 输入框（Via 搜索框）不支持 SET_SELECTION/CUT/COPY 确认失败（文档已标注限制）；`py_compile` + 编译器产物校验 + `npm run build` 通过 | 直连 `.probe_min.py` 会话记录 |
 | 串口会话（`0x03`/`0x04`/`0x05`/`0x07`） | 设备端 `build.ps1` 完整编译签名（EXIT=0，APK 20954→25050 bytes）+ `javap` 确认 `0x04`/`0x05`/`0x07` 与 `MAX_SERIAL_BUFFER=65536` + JVM 反射 harness（33 PASS / 0 FAIL）+ 源码静态断言（45 PASS / 0 FAIL）；PC `probe_test.py` 16 个参数校验用例与三侧组帧字节一致性（20 PASS / 0 FAIL）；前端 `npm run build` EXIT=0 + 抽取两处组件函数在 mock 环境跑边界与产物字符串（126 PASS / 0 FAIL）；后端 `py_compile` EXIT=0 | `.reasonix/logs/build_serial_session.log`、`.reasonix/logs/javap_serial_session.log`、`.reasonix/logs/SerialLogicHarness.java`、`.reasonix/logs/serial_logic_harness.log`、`.reasonix/logs/verify_serial_session_static.py`、`.reasonix/logs/verify_serial_session_static_run.log`、`.reasonix/logs/FrameBytesHarness.java`、`.reasonix/logs/frame_bytes_java.txt`、`.reasonix/logs/verify_frame_bytes.py`、`.reasonix/logs/verify_frame_bytes.log`、`.reasonix/logs/frontend_build_serial_session.log`、`.reasonix/logs/serial_session_frontend_check.js`、`.reasonix/logs/serial_session_frontend_check.log` |
 | Shell/截图/拍照（`0x08`/`0x09`/`0x0A`） | 设备端 `build.ps1` 完整编译签名（EXIT=0，含 CAMERA 权限声明）；服务端 `probe.py` `py_compile` EXIT=0；前端 `npm run build` EXIT=0；**真机端到端通过**（rk3568_r Android 11，2026-11-15）：心跳 version 1.0、shell 应用/root 身份（`uid=10120`/`uid=0(root)`）、空白命令回 `400 command is required`、截图 `via=su` PNG 800x1280 360065 字节、拍照 GhostActivity 窗口内 JPEG 1920x1080 745384 字节（cameraId 0，文件签名与 SOF 尺寸均已核验）；`/api/probe/capture` 新端点逻辑与实测路径一致（am start → 1s → 发帧），待服务重启后走端点复测 | `.DFM_Model/logs/` 构建与编译日志、`verify_capture_e2e.ps1` / `verify_capture_msg.ps1` / `verify_camera1.ps1`（不入库） |
 | PC 侧摄像头列表 / 拍照读走即删（v2.5 补充） | **真机通过**（192.168.0.34:5555，rk3568_r Android 11，2026-11-15）：`/api/probe/cameras` 返回 2 个摄像头（0 后置 / 1 前置，1920x1080）；`kind=photo` 响应带 base64（JPEG `ffd8ffe1`）、`deleted=true`，设备端 `photo_*.jpg` 前后 `ls` 对比确认新照片已删除，历史遗留 4 张一并清理；`kind=screenshot` 仍只返回 path 且文件存在。后端 26 项边界用例 PASS / 0 FAIL，前端 `npm run build` EXIT=0 | `.DFM_Model/logs/test_probe_cameras_capture.py`、`verify_probe_capture_real.py`（不入库） |

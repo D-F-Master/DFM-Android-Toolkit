@@ -32,6 +32,9 @@ SUPPORTED_STEP_TYPES = (
     "installApk", "deleteFolder", "startApp", "stopApp", "uninstallApp",
     "keyevent", "volume", "reboot", "tts", "accClick", "runScript",
     "sleep", "wait", "shell", "screenshot", "waitFor", "condition",
+    # 文本操作类（v2.21，走 0x15 text_op，对当前焦点输入框）
+    "clearText", "selectAllText", "copyText", "cutText", "pasteText",
+    "moveCursorHome", "moveCursorEnd", "deleteEnter",
 )
 # 分支动作允许直接执行的步骤功能（不含 condition 防套娃；runScript 单独处理）
 BRANCH_STEP_ACTIONS = tuple(t for t in SUPPORTED_STEP_TYPES if t not in ("runScript", "condition"))
@@ -212,6 +215,22 @@ class Compiler:
         if stype == "screenshot":
             label = str(step.get("label", "") or "").strip()
             return f"__shot({_js(label)});"
+
+        # 文本操作类（v2.21）：0x15 text_op，无参数，作用于设备当前焦点输入框；
+        # 设备端不支持该操作/无焦点输入框时 textOp 返 undefined → 抛错终止
+        _TEXT_OP_NAMES = {
+            "clearText": "clear",
+            "selectAllText": "selectAll",
+            "copyText": "copy",
+            "cutText": "cut",
+            "pasteText": "paste",
+            "moveCursorHome": "moveHome",
+            "moveCursorEnd": "moveEnd",
+            "deleteEnter": "deleteEnter",
+        }
+        if stype in _TEXT_OP_NAMES:
+            return (f"if (textOp({_js(_TEXT_OP_NAMES[stype])}) === undefined) "
+                    f"throw new Error('文本操作 {_TEXT_OP_NAMES[stype]} 失败：无焦点输入框或输入框不支持该操作');")
 
         if stype == "waitFor":
             tpl = str(step.get("template", "") or "").strip()

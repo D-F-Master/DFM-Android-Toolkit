@@ -239,6 +239,9 @@ ADB_STEP_TYPES = (
     "installApk", "deleteFolder", "startApp", "stopApp", "uninstallApp",
     "keyevent", "volume", "reboot", "tts", "accClick", "runScript",
     "sleep", "wait", "shell", "screenshot",
+    # 文本操作类（v2.21，走探针 0x15 text_op，对当前焦点输入框）
+    "clearText", "selectAllText", "copyText", "cutText", "pasteText",
+    "moveCursorHome", "moveCursorEnd", "deleteEnter",
 )
 # 视觉等待：反复截屏搜索模板图，命中才继续
 VISION_STEP_TYPES = ("waitFor",)
@@ -502,6 +505,11 @@ def _validate_adb_step(step_type: str, step: dict, idx: int) -> str:
         label = str(step.get("label", "") or "").strip()
         if len(label) > 64:
             return f"第 {idx} 步的截图名称过长（上限 64 字符）"
+        return ""
+
+    if step_type in ("clearText", "selectAllText", "copyText", "cutText",
+                     "pasteText", "moveCursorHome", "moveCursorEnd", "deleteEnter"):
+        # 文本操作类（v2.21）：无参数，作用于设备当前焦点输入框
         return ""
 
     return ""
@@ -1649,6 +1657,29 @@ def _exec_adb_step(device_id: str, step: dict, repeat_count: int = 1, round_no: 
             if not (isinstance(response, dict) and response.get("code") == 200):
                 _msg = (response.get("message") if isinstance(response, dict) else None) or "设备返回异常"
                 raise RuntimeError(f"无障碍点击失败: {_msg}")
+
+        elif stype in ("clearText", "selectAllText", "copyText", "cutText",
+                       "pasteText", "moveCursorHome", "moveCursorEnd", "deleteEnter"):
+            # 文本操作类（v2.21）：经探针 0x15 text_op 对当前焦点输入框执行无障碍文本操作
+            from routes.probe import run_probe
+
+            _TEXT_OP_MAP = {
+                "clearText": "clear",
+                "selectAllText": "selectAll",
+                "copyText": "copy",
+                "cutText": "cut",
+                "pasteText": "paste",
+                "moveCursorHome": "moveHome",
+                "moveCursorEnd": "moveEnd",
+                "deleteEnter": "deleteEnter",
+            }
+            d = run_probe(device_id, False, 0x15, {"op": _TEXT_OP_MAP[stype]})
+            if not d.get("connected"):
+                raise RuntimeError(f"探针通讯失败: {d.get('reason', '未知原因')}")
+            response = d.get("response") or {}
+            if not (isinstance(response, dict) and response.get("code") == 200):
+                _msg = (response.get("message") if isinstance(response, dict) else None) or "设备返回异常"
+                raise RuntimeError(f"文本操作失败: {_msg}")
 
         elif stype == "runScript":
             # 嵌套执行脚本：加载目标脚本文件，复用同一执行引擎跑完再继续

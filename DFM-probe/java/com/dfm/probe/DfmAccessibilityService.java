@@ -94,6 +94,17 @@ public class DfmAccessibilityService extends AccessibilityService {
         return dispatchGesture(builder.build(), null, null);
     }
 
+    /** 取当前输入焦点节点（0x15 text_op 用）；无焦点返回 null。
+     *  findFocus 是 AccessibilityService 实例方法（API 21+）。 */
+    AccessibilityNodeInfo findInputFocus() {
+        try {
+            return findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+        } catch (Exception e) {
+            Log.w(TAG, "findFocus failed: " + e);
+            return null;
+        }
+    }
+
     /**
      * 取当前屏幕最顶层应用窗口的根节点。
      *

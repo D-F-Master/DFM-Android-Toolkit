@@ -387,7 +387,7 @@ public class JsEngine {
                     "accExists", "sleep", "shell", "speak", "startApp", "stopApp", "installApk",
                     "uninstallApp", "deleteFolder", "reboot", "screenSize", "log", "randomDigits",
                     "volume", "screenshot", "installed", "stopped", "roundNo",
-                    "waitFor", "waitForTap", "inputUnicode"};
+                    "waitFor", "waitForTap", "inputUnicode", "textOp", "insertText"};
             dfm.defineFunctionProperties(names, DfmBridge.class, ScriptableObject.DONTENUM);
             ScriptableObject.putProperty(global, "dfm", dfm);
 
@@ -541,6 +541,41 @@ public class JsEngine {
             JSONObject res = bridge().probe.accessibilityClick(req);
             boolean clicked = res.optInt("code", 500) == 200;
             return clicked ? res.opt("data") : Context.getUndefinedValue();
+        }
+
+        /**
+         * 文本操作（0x15 text_op，v2.21）：对当前焦点输入框执行无障碍文本操作。
+         * textOp("clear") / textOp("selectAll") / textOp("copy") / textOp("cut") /
+         * textOp("paste") / textOp("moveHome") / textOp("moveEnd") /
+         * textOp("backspace") / textOp("deleteEnter") / textOp("deleteAll")。
+         * 失败（无焦点输入框/剪贴板空/不支持）返回 undefined，与 accClick 风格一致。
+         */
+        public static Object textOp(Object op) throws Exception {
+            String name = op == null ? "" : Context.toString(op).trim();
+            if (name.isEmpty()) {
+                throw new Exception("textOp 需传操作名（clear/selectAll/copy/cut/paste/moveHome/moveEnd/backspace/deleteEnter/deleteAll）");
+            }
+            JSONObject req = new JSONObject();
+            req.put("op", name);
+            JSONObject res = bridge().probe.textOp(req);
+            return res.optInt("code", 500) == 200 ? res.opt("data") : Context.getUndefinedValue();
+        }
+
+        /** 在光标处/行首/行尾插入文本（0x15 insert/insertHome/insertEnd，借助剪贴板通道，用后恢复）。 */
+        public static Object insertText(Object where, Object text) throws Exception {
+            String pos = where == null ? "" : Context.toString(where).trim();
+            String val = text == null ? "" : Context.toString(text);
+            if (!pos.equals("cursor") && !pos.equals("home") && !pos.equals("end")) {
+                throw new Exception("insertText 位置参数必须是 cursor/home/end");
+            }
+            if (val.isEmpty()) {
+                throw new Exception("insertText 需传非空 text");
+            }
+            JSONObject req = new JSONObject();
+            req.put("op", pos.equals("cursor") ? "insert" : (pos.equals("home") ? "insertHome" : "insertEnd"));
+            req.put("text", val);
+            JSONObject res = bridge().probe.textOp(req);
+            return res.optInt("code", 500) == 200 ? res.opt("data") : Context.getUndefinedValue();
         }
 
         /**

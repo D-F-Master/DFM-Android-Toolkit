@@ -27,6 +27,7 @@ import android.media.Image;
 import android.media.ImageReader;
 import android.media.MediaMetadataRetriever;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
@@ -36,6 +37,8 @@ import android.speech.tts.TextToSpeech;
 import android.speech.tts.UtteranceProgressListener;
 import android.util.Log;
 import android.util.Size;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.view.InputDevice;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
@@ -109,6 +112,7 @@ public class ProbeService extends Service {
     private static final int CMD_ACCESSIBILITY_CLICK = 0x0D;
     private static final int CMD_SCRIPT_IMPORT = 0x0E;
     private static final int CMD_SCRIPT_LIST = 0x0F;
+    private static final int CMD_TEXT_OP = 0x15;
     private static final int CMD_SCRIPT_RUN_JS = 0x13;
     private static final int CMD_SCRIPT_STOP = 0x14;
     private static final int CMD_ACK = 0x06;
@@ -372,6 +376,7 @@ public class ProbeService extends Service {
                     && cmd != CMD_SHELL && cmd != CMD_SCREENSHOT && cmd != CMD_CAMERA
                     && cmd != CMD_ACCESSIBILITY_SETTINGS && cmd != CMD_ACCESSIBILITY_TREE
                     && cmd != CMD_ACCESSIBILITY_CLICK
+                    && cmd != CMD_TEXT_OP
                     && cmd != CMD_SCRIPT_IMPORT && cmd != CMD_SCRIPT_LIST
                     && cmd != CMD_SCRIPT_RUN_JS && cmd != CMD_SCRIPT_STOP;
             JSONObject res = execute(cmd, req, unknown);
@@ -482,6 +487,17 @@ public class ProbeService extends Service {
             } catch (Exception e) {
                 Log.w(TAG, "cmd 0x" + Integer.toHexString(cmd) + " failed: " + e);
                 return fail(500, "cmd failed: " + e);
+            }
+        }
+        if (cmd == CMD_TEXT_OP) {
+            try {
+                return textOp(req);
+            } catch (IllegalArgumentException e) {
+                Log.w(TAG, "text op param error: " + e);
+                return fail(400, e.getMessage());
+            } catch (Exception e) {
+                Log.w(TAG, "text op failed: " + e);
+                return fail(500, "text op failed: " + e);
             }
         }
         if (cmd == CMD_SCRIPT_IMPORT || cmd == CMD_SCRIPT_LIST
@@ -1367,6 +1383,307 @@ public class ProbeService extends Service {
         data.put("index", index);
         data.put("matchCount", matchCount);
         return ok(data);
+    }
+
+    /**
+     * 文本操作（0x15 text_op，v2.21）：对当前焦点输入框执行无障碍文本操作。
+     * 纯 keyevent 无法合成 Shift/Ctrl（Android 9/11 的 input 无 keycombination），
+     * 选区类操作（全选/复制/剪切）只能走无障碍 ACTION_SET_SELECTION + COPY/CUT/PASTE。
+     * 请求 {"op":"clear|selectAll|copy|cut|paste|moveHome|moveEnd|backspace|deleteEnter|deleteAll",
+     *       "maxBackspace":300(可选，backspace/deleteAll 的字符上限),
+     *       "text":"..."(insert/insertHome/insertEnd 的插入内容)}。
+     * 返回 data {op, applied, textLength[, text]}。
+     */
+    JSONObject textOp(JSONObject req) throws Exception {
+        String op = req.optString("op", "").trim();
+        if (op.isEmpty()) {
+            return fail(400, "op 必填（clear/selectAll/copy/cut/paste/moveHome/moveEnd/backspace/deleteEnter/deleteAll/insert/insertHome/insertEnd）");
+        }
+        DfmAccessibilityService svc = DfmAccessibilityService.instance();
+        if (svc == null) {
+            openAccessibilitySettings();
+            return fail(500, "accessibility service not enabled (已在设备上打开无障碍设置页，请启用 DFM Probe 后重试)");
+        }
+        AccessibilityNodeInfo focus = svc.findInputFocus();
+        if (focus == null) {
+            // 部分输入框不回报 FOCUS_INPUT：从活动窗口找可编辑节点
+            AccessibilityNodeInfo root = svc.topWindowRoot();
+            focus = findEditableNode(root, new AtomicInteger(0));
+        }
+        if (focus == null) {
+            return fail(404, "无焦点输入框（请先点击输入框获得焦点）");
+        }
+        try {
+            return applyTextOp(svc, focus, req, op);
+        } finally {
+            focus.recycle();
+        }
+    }
+
+    /** 在无障碍树中找第一个可编辑节点（textOp 的焦点兜底查找）。 */
+    private AccessibilityNodeInfo findEditableNode(AccessibilityNodeInfo node, AtomicInteger guard) {
+        if (node == null) {
+            return null;
+        }
+        if (guard.incrementAndGet() > MAX_TREE_NODES) {
+            return null;
+        }
+        if (node.isEditable()) {
+            return node;
+        }
+        for (int i = 0; i < node.getChildCount(); i++) {
+            AccessibilityNodeInfo child = node.getChild(i);
+            if (child == null) {
+                continue;
+            }
+            AccessibilityNodeInfo hit = findEditableNode(child, guard);
+            if (hit != null) {
+                if (hit != child) {
+                    child.recycle();
+                }
+                return hit;
+            }
+            child.recycle();
+        }
+        return null;
+    }
+
+    /**
+     * 执行具体文本操作。focus 可重入读取文本；每次 SET_SELECTION 后重取节点
+     * 状态（CUT/PASTE 后节点内容即时刷新，部分实现不回报 textLength 变化）。
+     */
+    private JSONObject applyTextOp(DfmAccessibilityService svc, AccessibilityNodeInfo focus,
+                                   JSONObject req, String op) throws Exception {
+        int maxBackspace = req.optInt("maxBackspace", 300);
+        String text = req.optString("text", "");
+        JSONObject data = new JSONObject();
+        data.put("op", op);
+        boolean applied = false;
+        CharSequence cs = focus.getText();
+        int len = cs == null ? 0 : cs.length();
+
+        if (op.equals("moveHome") || op.equals("moveEnd")) {
+            // 移动光标：SET_SELECTION(光标位置, 同位置) 不产生选区
+            int pos = op.equals("moveHome") ? 0 : len;
+            applied = focus.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION,
+                    selectionArgs(pos, pos));
+        } else if (op.equals("selectAll")) {
+            applied = len > 0 && focus.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION,
+                    selectionArgs(0, len));
+        } else if (op.equals("copy") || op.equals("cut")) {
+            // 无选区时默认全选（对齐「复制」的直觉语义）；先 SET_SELECTION 再 COPY/CUT
+            if (len > 0) {
+                focus.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selectionArgs(0, len));
+            }
+            applied = focus.performAction(op.equals("copy")
+                    ? AccessibilityNodeInfo.ACTION_COPY : AccessibilityNodeInfo.ACTION_CUT);
+        } else if (op.equals("paste")) {
+            ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm == null || cm.getPrimaryClip() == null || cm.getPrimaryClip().getItemCount() == 0) {
+                return fail(404, "剪贴板为空");
+            }
+            applied = focus.performAction(AccessibilityNodeInfo.ACTION_PASTE);
+        } else if (op.equals("moveHome") || op.equals("moveEnd")) {
+            // unreachable: move 已在上方处理（此处防重复分支，保留编译安全）
+        } else if (op.equals("clear")) {
+            // 首选 SET_SELECTION+逐字符 CUT（不覆盖输入过滤）；输入框不支持时
+            // fallback SET_TEXT("")（绕过 IME 但兼容性最好，实测 ztl 自定义框只有这条路通）
+            for (int i = 0; i < maxBackspace; i++) {
+                cs = focus.getText();
+                int cur = cs == null ? 0 : cs.length();
+                if (cur <= 0) {
+                    break;
+                }
+                if (!focus.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selectionArgs(cur - 1, cur))) {
+                    break;
+                }
+                if (!focus.performAction(AccessibilityNodeInfo.ACTION_CUT)) {
+                    break;
+                }
+                applied = true;
+            }
+            cs = focus.getText();
+            if (cs != null && cs.length() > 0) {
+                Bundle st = new Bundle();
+                st.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "");
+                applied = focus.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, st);
+            }
+            cs = focus.getText();
+            len = cs == null ? 0 : cs.length();
+        } else if (op.equals("backspace")) {
+            // 光标前删一个字符：SET_SELECTION(cursor-1, cursor)+CUT，失败 fallback
+            // SET_TEXT 重写「去掉光标前一个字符」的全文（读到的 text 就是全文，光标未知时删末字符）
+            Bundle sel = currentSelection(focus);
+            int cursor = sel.getInt("ACTION_ARGUMENT_SELECTION_END_INT", len);
+            if (cursor <= 0 || cursor > len) {
+                cursor = len;
+            }
+            if (len <= 0 || cursor <= 0) {
+                data.put("applied", false);
+                data.put("textLength", len);
+                data.put("text", cs == null ? "" : cs.toString());
+                return ok(data);
+            }
+            applied = focus.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selectionArgs(cursor - 1, cursor))
+                    && focus.performAction(AccessibilityNodeInfo.ACTION_CUT);
+            cs = focus.getText();
+            if (cs != null && cs.length() == len) {
+                String remain = cs.toString();
+                Bundle st = new Bundle();
+                st.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
+                        remain.substring(0, Math.max(0, cursor - 1)) + remain.substring(cursor));
+                applied = focus.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, st);
+            }
+        } else if (op.equals("deleteEnter") || op.equals("deleteAll")) {
+            // 删光标前一行（遇换行停） / 删光标前全部文本（逐字符 CUT）
+            Bundle sel = currentSelection(focus);
+            int cursor = sel.getInt("ACTION_ARGUMENT_SELECTION_END_INT", len);
+            for (int i = 0; i < maxBackspace; i++) {
+                cs = focus.getText();
+                len = cs == null ? 0 : cs.length();
+                if (cursor > len) {
+                    cursor = len;
+                }
+                if (cursor <= 0) {
+                    break;
+                }
+                char prev = cs.charAt(cursor - 1);
+                if (!focus.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selectionArgs(cursor - 1, cursor))) {
+                    break;
+                }
+                if (!focus.performAction(AccessibilityNodeInfo.ACTION_CUT)) {
+                    break;
+                }
+                applied = true;
+                cursor--;
+                if (op.equals("deleteEnter") && prev == '\n') {
+                    break;
+                }
+            }
+            // CUT 全程无效时 fallback SET_TEXT 一次性重写
+            cs = focus.getText();
+            if (cs != null && cs.length() > 0) {
+                int cutTo;
+                if (op.equals("deleteAll")) {
+                    cutTo = 0;
+                } else {
+                    // deleteEnter：无法感知换行位置时保守删光标前一字符
+                    cutTo = Math.max(0, cursor - 1);
+                }
+                String remain = cs.toString();
+                if (cutTo <= remain.length()) {
+                    Bundle st = new Bundle();
+                    st.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
+                            remain.substring(cutTo));
+                    applied = focus.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, st);
+                }
+            }
+        } else if (op.equals("insert") || op.equals("insertHome") || op.equals("insertEnd")) {
+            // 在光标处 / 行首 / 行尾插入文本：改选区到插入点后 ACTION_PASTE 剪贴板内容
+            if (text.isEmpty()) {
+                throw new IllegalArgumentException("insert 操作需填写 text");
+            }
+            ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            ClipData old = cm == null ? null : cm.getPrimaryClip();
+            CharSequence oldText = old == null || old.getItemCount() == 0 ? null : old.getItemAt(0).coerceToText(this);
+            cm.setPrimaryClip(ClipData.newPlainText("dfm", text));
+            int pos;
+            if (op.equals("insertHome")) {
+                pos = 0;
+            } else if (op.equals("insertEnd")) {
+                pos = len;
+            } else {
+                Bundle sel = currentSelection(focus);
+                pos = sel.getInt("ACTION_ARGUMENT_SELECTION_END_INT", len);
+            }
+            if (pos > len) {
+                pos = len;
+            }
+            if (pos < 0) {
+                pos = 0;
+            }
+            applied = focus.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selectionArgs(pos, pos))
+                    && pasteViaClipboard(cm, text, oldText, focus, pos);
+            // 恢复原剪贴板（insert 借用剪贴板通道，不破坏用户原内容）
+            restoreClipboard(cm, oldText);
+        } else {
+            throw new IllegalArgumentException("未知 op: " + op);
+        }
+
+        cs = focus.getText();
+        int cur = cs == null ? 0 : cs.length();
+        data.put("applied", applied);
+        data.put("textLength", cur);
+        data.put("text", cs == null ? "" : cs.toString());
+        if (!applied && !op.equals("clear") && !op.equals("deleteEnter") && !op.equals("deleteAll")) {
+            return fail(500, "输入框不支持该操作（" + op + " 的无障碍 ACTION 返回 false）");
+        }
+        return ok(data);
+    }
+
+    /** 构造 ACTION_SET_SELECTION 的位置参数 Bundle。 */
+    private static Bundle selectionArgs(int start, int end) {
+        Bundle args = new Bundle();
+        args.putInt("ACTION_ARGUMENT_SELECTION_START_INT", start);
+        args.putInt("ACTION_ARGUMENT_SELECTION_END_INT", end);
+        return args;
+    }
+
+    /** 读取节点当前选区（performAction 无“读选区”动作；performAction 返回值不携带
+     *  选区状态，这里返回“未知选区”标记 bundle，后续读 getInt 的 -1 即代表未知）。 */
+    private static Bundle currentSelection(AccessibilityNodeInfo node) {
+        Bundle args = new Bundle();
+        args.putInt("ACTION_ARGUMENT_SELECTION_START_INT", -1);
+        args.putInt("ACTION_ARGUMENT_SELECTION_END_INT", -1);
+        return args;
+    }
+
+    /**
+     * 剪贴板写入需主线程 Handler（部分 ROM 校验，见 JsEngine.inputUnicode 同款处理）：
+     * textOp 常由 TCP 线程/JS 引擎线程调用，切主线程 setPrimaryClip 后再 PASTE。
+     */
+    private boolean pasteViaClipboard(ClipboardManager cm, String text, CharSequence oldText,
+                                      AccessibilityNodeInfo focus, int pos) throws Exception {
+        if (cm == null) {
+            return false;
+        }
+        final Object[] err = new Object[1];
+        final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
+        new Handler(getMainLooper()).post(() -> {
+            try {
+                cm.setPrimaryClip(ClipData.newPlainText("dfm", text));
+            } catch (Exception e) {
+                err[0] = e.getMessage() == null ? e.toString() : e.getMessage();
+            } finally {
+                latch.countDown();
+            }
+        });
+        latch.await(3000, java.util.concurrent.TimeUnit.MILLISECONDS);
+        if (err[0] != null) {
+            Log.w(TAG, "textOp paste clipboard write failed: " + err[0]);
+            return false;
+        }
+        return focus.performAction(AccessibilityNodeInfo.ACTION_PASTE);
+    }
+
+    /** insert 借用剪贴板后恢复原内容（主线程执行，同 pasteViaClipboard）。 */
+    private void restoreClipboard(ClipboardManager cm, CharSequence oldText) {
+        if (cm == null) {
+            return;
+        }
+        new Handler(getMainLooper()).post(() -> {
+            try {
+                if (oldText != null) {
+                    cm.setPrimaryClip(ClipData.newPlainText("dfm", oldText));
+                } else if (Build.VERSION.SDK_INT >= 28) {
+                    cm.clearPrimaryClip();
+                } else {
+                    cm.setPrimaryClip(ClipData.newPlainText("dfm", ""));
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "restore clipboard failed: " + e);
+            }
+        });
     }
 
     /**

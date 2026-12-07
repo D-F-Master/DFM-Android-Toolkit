@@ -269,6 +269,14 @@ const scriptStepLabel = (step: any): string => {
   if (step.type === 'wait') return `主动等待 ${step.ms ?? 1000}ms`
   if (step.type === 'shell') return `Shell「${step.command || '（未填写命令）'}」`
   if (step.type === 'screenshot') return `截图存档${step.label ? ` ${step.label}` : ''}`
+  if (step.type === 'clearText') return '清除输入（清空焦点输入框）'
+  if (step.type === 'selectAllText') return '全选文本'
+  if (step.type === 'copyText') return '复制文本'
+  if (step.type === 'cutText') return '剪切文本'
+  if (step.type === 'pasteText') return '粘贴文本'
+  if (step.type === 'moveCursorHome') return '光标到行首'
+  if (step.type === 'moveCursorEnd') return '光标到行尾'
+  if (step.type === 'deleteEnter') return '删除前一行'
   if (step.type === 'runScript') return `执行脚本 ${step.script || '（未选择）'}${step.repeat && step.repeat > 1 ? ` ×${step.repeat} 轮` : ''}`
   if (step.type === 'accClick') {
     const parts = [
@@ -420,35 +428,21 @@ const scriptOnKeyDown = async (ev: KeyboardEvent) => {
   }
 
   if (isBackspace) {
-    // 退格发给设备；录制时：正在合并窗口内的输入步骤→同步裁剪文本（脚本更干净）；
-    // 否则（无正在合并的输入步骤，如输入已提交/焦点已换）→记录 keyevent 67 步骤，
-    // 否则这次的退格操作在回放时会丢失（用户报过「按退格没有记录」）。
+    // 退格发给设备；录制时：正在合并窗口内的输入步骤→同步裁剪文本（脚本更干净）。
+    // 合并窗口外不再记录 keyevent 67 步骤（用户要求去掉记录）：
+    // 合并窗口外的退格只视为设备上的临时编辑，不进脚本（脚本里的输入步骤
+    // 用文本输入/清除输入等步骤保证回放结果，不依赖退格重放）。
     scriptSendKey('backspace')
     if (!scriptRecording.value) return
     // 定位被编辑的输入步骤：仅当正在合并的那一步是输入步骤时裁剪它；
-    // 不再回退找「列表里最后一个输入步骤」——合并窗口外的退格属于设备上的独立按键操作
+    // 不再回退找「列表里最后一个输入步骤」——合并窗口外的退格不记录任何步骤
     let idx = scriptTypingIndex
     if (
       idx < 0 ||
       !scriptSteps.value[idx] ||
       scriptSteps.value[idx].type !== 'input'
     ) {
-      // 没有正在合并的输入步骤 → 记录/合并退格按键步骤：
-      // 连续多次退格不堆步骤，追加到最后一个退格步骤的执行次数上（count+1）
-      const last = scriptSteps.value[scriptSteps.value.length - 1]
-      if (last && last.type === 'keyevent' && last.keycode === 67) {
-        last.count = (last.count || 1) + 1
-        showNotification(`已记录第 ${scriptSteps.value.length} 步：${scriptStepLabel(last)}（退格 ×${last.count}）`, 'info')
-        return
-      }
-      const step = {
-        type: 'keyevent' as const,
-        keycode: 67,
-        interval: scriptOpConfig.value.tap.interval,
-        count: 1,
-      }
-      scriptSteps.value.push(step)
-      showNotification(`已记录第 ${scriptSteps.value.length} 步：${scriptStepLabel(step)}`, 'info')
+      // 没有正在合并的输入步骤 → 只发镜像不记录（用户要求去掉退格记录）
       return
     }
     const target = scriptSteps.value[idx]
