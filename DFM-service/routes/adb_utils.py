@@ -62,9 +62,12 @@ def execute_adb_command(command: str, timeout: int = 5) -> dict:
         )
         if result.returncode != 0:
             logger.warning(f"ADB command failed: {result.stderr or result.stdout}")
+            # 失败时也保留 stdout/stderr：部分设备（如高通 msm8953）的复合 shell 命令
+            # 退出码非零但输出完整，调用方可据此回退使用 stdout（见 get_device_info）
             return {
                 "success": False,
                 "error": result.stderr or result.stdout,
+                "stdout": result.stdout,
                 "stderr": result.stderr
             }
         logger.info(f"ADB command executed successfully")
@@ -329,8 +332,20 @@ def get_device_info(request: DeviceIdRequest):
         'cat /sys/class/net/eth0/address 2>/dev/null"',
         timeout=10,
     )
+    # 兼容部分设备（如高通 msm8953）：SELinux 拒绝读 /sys/class/net/*/address 时，
+    # 复合命令末尾的 cat 以非零码结束导致整体退出码非零，但 getprop 输出完整地留在 stdout。
+    # 退出码非零但 stdout 有数据且 stderr 为空时，仍信任 stdout 解析。
+    props_raw = ""
     if props_result["success"]:
-        prop_text, _, mac_text = props_result["stdout"].partition("===MAC===")
+        props_raw = props_result["stdout"]
+    elif (props_result.get("stdout") or "").strip() and not (props_result.get("stderr") or "").strip():
+        logger.info(
+            f"Device {device_id}: props command exited non-zero but stdout has data, "
+            "fallback to parsing stdout"
+        )
+        props_raw = props_result["stdout"]
+    if props_raw:
+        prop_text, _, mac_text = props_raw.partition("===MAC===")
         props = _parse_getprop_output(prop_text)
         mac_lines = [line.strip() for line in mac_text.splitlines() if line.strip()]
         if len(mac_lines) > 0:
@@ -368,6 +383,12 @@ def get_device_info(request: DeviceIdRequest):
     unlock_raw = props.get('ro.boot.verifiedbootstate', 'Unknown')
     unlock_status = unlock_status_map.get(unlock_raw, unlock_raw)
 
+    # SN 兼容：部分厂商固件把 ro.serialno 写死为 "0"（如高通 msm8953），
+    # 此时回退到 bootloader 序列号 ro.boot.serialno
+    sn = (props.get('ro.serialno') or "").strip()
+    if not sn or sn.lower() in ("0", "unknown", "n/a"):
+        sn = (props.get('ro.boot.serialno') or "").strip()
+
     info = {
         "model": props.get('ro.product.model', 'Unknown'),
         "version": props.get('ro.build.version.release', 'Unknown'),
@@ -379,7 +400,7 @@ def get_device_info(request: DeviceIdRequest):
         "buildDate": props.get('ro.build.date', 'Unknown'),
         "codename": props.get('ro.product.device', 'Unknown'),
         "unlockStatus": unlock_status,
-        "sn": props.get('ro.serialno', 'Unknown'),
+        "sn": sn or 'Unknown',
         "wifiMac": wifi_mac,
         "ethMac": eth_mac,
     }

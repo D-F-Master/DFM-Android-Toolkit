@@ -157,6 +157,7 @@ const SCRIPT_ADB_STEPS: Array<{ type: string; label: string; icon: string }> = [
   { type: 'accClick', label: '无障碍点击', icon: '🎯' },
   { type: 'runScript', label: '执行脚本', icon: '🧩' },
   { type: 'sleep', label: '固定延时', icon: '⏳' },
+  { type: 'wait', label: '主动等待', icon: '⏱️' },
   { type: 'shell', label: '执行Shell', icon: '💻' },
   { type: 'screenshot', label: '截图存档', icon: '📸' },
 ]
@@ -174,6 +175,8 @@ const SCRIPT_VARIABLE_HELP = `输入框支持的关键字：
 {执行次数} → 当前第几次执行
 {执行轮数} → 当前第几轮
 {n位随机数} → n 位随机数字（n 取 1~18，如 {6位随机数}）
+
+命中序号支持关键字：accClick 步骤/条件的「命中序号」可填 {执行次数} 等（如配合执行次数=12 逐个点列表项）
 
 无障碍点击 text/desc 通配符（整串匹配，找不到节点直接失败）：
 * → 任意数量任意字符
@@ -216,6 +219,7 @@ const scriptBranchStepDefaults = (action: string): Record<string, any> => {
     case 'swipe': return { x1: cx, y1: cy, x2: cx, y2: Math.min(scriptMeta.height - 1, cy + 300) }
     case 'input': return { text: '' }
     case 'waitFor': return { template: '', threshold: 0.85 }
+    case 'wait': return { ms: 1000 }
     // 分支对象的 action 键被分支动作占用，音量子动作存 volumeAction
     case 'volume': return { volumeAction: 'up', stream: 'media' }
     default: return scriptAdbStepDefaults(action)
@@ -228,8 +232,8 @@ const scriptConditionDefaults = (kind: string): Record<string, any> => {
     case 'template': return { template: '', threshold: 0.85 }
     case 'shell': return { command: '', expected: '' }
     case 'time': return { targetTime: '09:00', timeout: 3600 }
-    case 'accClick': return { id: '', text: '', desc: '' }
-    // accExists 与 accClick 共用 id/text/desc，返回空对象保留已填值
+    case 'accClick': return { id: '', text: '', desc: '', withinId: '', index: '' }
+    // accExists 与 accClick 共用 id/text/desc，返回空对象保留已填值（含 v2.17 withinId/index）
     case 'accExists': return {}
     default: return {}
   }
@@ -240,6 +244,7 @@ const onScriptConditionKindChange = (step: any, kind: string) => {
   for (const field of ['packageName', 'template', 'threshold', 'command', 'expected', 'targetTime', 'timeout']) {
     delete step[field]
   }
+  // withinId/index 为 accClick/accExists 共用，不删，避免切换回误丢已填值
   Object.assign(step, scriptConditionDefaults(kind))
   if (kind === 'template') fetchScriptTemplates()
 }
@@ -389,9 +394,10 @@ const scriptAdbStepDefaults = (type: string): Record<string, any> => {
     case 'keyevent': return { keycode: 4 }
     case 'volume': return { action: 'up', stream: 'media' }
     case 'tts': return { text: '' }
-    case 'accClick': return { id: '', text: '', desc: '' }
+    case 'accClick': return { id: '', text: '', desc: '', withinId: '', index: '' }
     case 'runScript': return { script: '', repeat: 1 }
     case 'sleep': return { seconds: 3 }
+    case 'wait': return { ms: 1000 }
     case 'shell': return { command: '', timeout: 60 }
     case 'screenshot': return { label: '' }
     default: return {}
@@ -2568,6 +2574,14 @@ onUnmounted(() => {
                                 <span>内容描述</span>
                                 <el-input v-model="step.desc" class="ep-config-input" placeholder="精确匹配，如 提交按钮" title="v2.15 匹配规则：无通配符时精确相等；支持通配符：* 任意多字符、? 单个字符、[abc] 任一字符、{a,b} 任一选项。找不到匹配节点时步骤直接失败，不再兑底点击" />
                               </div>
+                              <div v-if="step.kind === 'accClick' || step.kind === 'accExists'" class="script-config-row">
+                                <span>容器ID</span>
+                                <el-input v-model="step.withinId" class="ep-config-input" placeholder="可选，如 com.x:id/dialogRoot" title="v2.17 可选：容器 resource-id。先定位容器节点，再只在容器子树内按条件匹配；容器不存在时条件不成立。用于列表项/弹窗内重名控件的范围限定" />
+                              </div>
+                              <div v-if="step.kind === 'accClick'" class="script-config-row">
+                                <span>命中序号</span>
+                                <el-input v-model="step.index" class="ep-config-input" placeholder="可选，如 0 / -1 / {执行次数}" title="v2.18 可选：同条件命中多个节点时点第 N 个；0=第一个，负数=倒数（-1=最后一个）。支持关键字 {执行次数}/{执行轮数}（如配合执行次数=12 逐个点列表）；非法值回退 0" />
+                              </div>
                               <div class="script-config-row">
                                 <span>成立时</span>
                                 <el-select v-model="step.onTrue.action" class="ep-config-select" @change="onScriptBranchActionChange(step.onTrue, idx)">
@@ -2686,9 +2700,21 @@ onUnmounted(() => {
                                 <span>描述 desc</span>
                                 <el-input v-model="step.onTrue.desc" class="ep-config-input" placeholder="content-desc 精确匹配" title="v2.15 匹配规则：无通配符时精确相等；支持通配符：* 任意多字符、? 单个字符、[abc] 任一字符、{a,b} 任一选项。找不到匹配节点时步骤直接失败，不再兑底点击" />
                               </div>
+                              <div v-if="step.onTrue.action === 'accClick'" class="script-config-row">
+                                <span>容器ID</span>
+                                <el-input v-model="step.onTrue.withinId" class="ep-config-input" placeholder="可选，如 com.x:id/dialogRoot" title="v2.17 可选：容器 resource-id。先定位容器节点，再只在容器子树内匹配；容器不存在时分支动作失败" />
+                              </div>
+                              <div v-if="step.onTrue.action === 'accClick'" class="script-config-row">
+                                <span>命中序号</span>
+                                <el-input v-model="step.onTrue.index" class="ep-config-input" placeholder="可选，如 0 / -1 / {执行次数}" title="v2.18 可选：命中多个节点时点第 N 个；0=第一个，负数=倒数（-1=最后一个）。支持关键字 {执行次数}/{执行轮数}；非法值回退 0" />
+                              </div>
                               <div v-if="step.onTrue.action === 'sleep'" class="script-config-row">
                                 <span>延时时长(秒)</span>
                                 <el-input-number v-model="step.onTrue.seconds" class="ep-config-num" :min="0.1" :max="3600" :step="0.5" :precision="1" controls-position="right" />
+                              </div>
+                              <div v-if="step.onTrue.action === 'wait'" class="script-config-row">
+                                <span>等待时长(ms)</span>
+                                <el-input-number v-model="step.onTrue.ms" class="ep-config-num" :min="1" :max="3600000" :step="100" :precision="0" controls-position="right" />
                               </div>
                               <div v-if="step.onTrue.action === 'shell'" class="script-config-row">
                                 <span>Shell 命令</span>
@@ -2836,9 +2862,21 @@ onUnmounted(() => {
                                 <span>描述 desc</span>
                                 <el-input v-model="step.onFalse.desc" class="ep-config-input" placeholder="content-desc 精确匹配" title="v2.15 匹配规则：无通配符时精确相等；支持通配符：* 任意多字符、? 单个字符、[abc] 任一字符、{a,b} 任一选项。找不到匹配节点时步骤直接失败，不再兑底点击" />
                               </div>
+                              <div v-if="step.onFalse.action === 'accClick'" class="script-config-row">
+                                <span>容器ID</span>
+                                <el-input v-model="step.onFalse.withinId" class="ep-config-input" placeholder="可选，如 com.x:id/dialogRoot" title="v2.17 可选：容器 resource-id。先定位容器节点，再只在容器子树内匹配；容器不存在时分支动作失败" />
+                              </div>
+                              <div v-if="step.onFalse.action === 'accClick'" class="script-config-row">
+                                <span>命中序号</span>
+                                <el-input v-model="step.onFalse.index" class="ep-config-input" placeholder="可选，如 0 / -1 / {执行次数}" title="v2.18 可选：命中多个节点时点第 N 个；0=第一个，负数=倒数（-1=最后一个）。支持关键字 {执行次数}/{执行轮数}；非法值回退 0" />
+                              </div>
                               <div v-if="step.onFalse.action === 'sleep'" class="script-config-row">
                                 <span>延时时长(秒)</span>
                                 <el-input-number v-model="step.onFalse.seconds" class="ep-config-num" :min="0.1" :max="3600" :step="0.5" :precision="1" controls-position="right" />
+                              </div>
+                              <div v-if="step.onFalse.action === 'wait'" class="script-config-row">
+                                <span>等待时长(ms)</span>
+                                <el-input-number v-model="step.onFalse.ms" class="ep-config-num" :min="1" :max="3600000" :step="100" :precision="0" controls-position="right" />
                               </div>
                               <div v-if="step.onFalse.action === 'shell'" class="script-config-row">
                                 <span>Shell 命令</span>
@@ -2941,6 +2979,14 @@ onUnmounted(() => {
                               <span>描述 desc</span>
                               <el-input v-model="step.desc" class="ep-config-input" placeholder="精确匹配，如「提交按钮」" title="v2.15 匹配规则：无通配符时精确相等；支持通配符：* 任意多字符、? 单个字符、[abc] 任一字符、{a,b} 任一选项。找不到匹配节点时步骤直接失败，不再兑底点击" />
                             </div>
+                            <div v-if="step.type === 'accClick'" class="script-config-row">
+                              <span>容器ID</span>
+                              <el-input v-model="step.withinId" class="ep-config-input" placeholder="可选，如 com.x:id/dialogRoot" title="v2.17 可选：容器 resource-id。先定位容器节点，再只在容器子树内按条件匹配；容器不存在时步骤失败。用于列表项/弹窗内重名控件的范围限定" />
+                            </div>
+                            <div v-if="step.type === 'accClick'" class="script-config-row">
+                              <span>命中序号</span>
+                              <el-input v-model="step.index" class="ep-config-input" placeholder="可选，如 0 / -1 / {执行次数}" title="v2.18 可选：同条件命中多个节点时点第 N 个；0=第一个，负数=倒数（-1=最后一个）。支持关键字 {执行次数}/{执行轮数}（如配合执行次数=12 逐个点列表）；非法值回退 0" />
+                            </div>
                             <div v-if="step.type === 'runScript'" class="script-config-row">
                               <span>目标脚本</span>
                               <el-select v-model="step.script" class="ep-config-select" placeholder="选择已保存的脚本" :loading="scriptSavedLoading" filterable>
@@ -2954,6 +3000,10 @@ onUnmounted(() => {
                             <div v-if="step.type === 'sleep'" class="script-config-row">
                               <span>延时时长(秒)</span>
                               <el-input-number v-model="step.seconds" class="ep-config-num" :min="0.1" :max="3600" :step="0.5" :precision="1" controls-position="right" />
+                            </div>
+                            <div v-if="step.type === 'wait'" class="script-config-row">
+                              <span>等待时长(ms)</span>
+                              <el-input-number v-model="step.ms" class="ep-config-num" :min="1" :max="3600000" :step="100" :precision="0" controls-position="right" />
                             </div>
                             <div v-if="step.type === 'shell'" class="script-config-row">
                               <span>Shell 命令</span>

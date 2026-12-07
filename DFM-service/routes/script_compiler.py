@@ -8,7 +8,8 @@
 与 PC 引擎（script.py::_run_script_on_device）逐条对齐的语义：
 - 轮次循环在设备引擎 Java 层（每轮 evaluateString 一次 script.js），
   {执行轮数} 通过 dfm.roundNo() 读取；
-- {执行次数} = 步骤在本轮内的 1 基序号（与 PC 传 i+1 一致），编译期为常量；
+- {执行次数} = count 循环内第几次执行（__iterNo 运行期展开，1 基，与 PC 传 i+1
+  一致）；不在 count 循环内恒为 1，分支子步骤里取当前全局值；
 - count/interval/retry 步骤级循环；condition 分支（goto/stop/fail/runScript/
   直接执行步骤功能，含 volumeAction 映射）；goto 上限 100 每块独立计数；
 - runScript 嵌套：编译期内联子脚本步骤数组（深度上限 3），独立 idx/jumps；
@@ -30,7 +31,7 @@ SUPPORTED_STEP_TYPES = (
     "tap", "swipe", "longpress", "input",
     "installApk", "deleteFolder", "startApp", "stopApp", "uninstallApp",
     "keyevent", "volume", "reboot", "tts", "accClick", "runScript",
-    "sleep", "shell", "screenshot", "waitFor", "condition",
+    "sleep", "wait", "shell", "screenshot", "waitFor", "condition",
 )
 # 分支动作允许直接执行的步骤功能（不含 condition 防套娃；runScript 单独处理）
 BRANCH_STEP_ACTIONS = tuple(t for t in SUPPORTED_STEP_TYPES if t not in ("runScript", "condition"))
@@ -52,7 +53,13 @@ def _js(v) -> str:
 
 
 def _js_obj(d: dict) -> str:
-    parts = [f"{k}: {_js(v)}" for k, v in (d or {}).items()]
+    # 值为 __accIdx(…) 裸 JS 表达式（index 关键字展开）时原样输出，不转字符串字面量
+    parts = []
+    for k, v in (d or {}).items():
+        if isinstance(v, str) and v.startswith("__accIdx(") and v.endswith(")"):
+            parts.append(f"{k}: {v}")
+        else:
+            parts.append(f"{k}: {_js(v)}")
     return "{" + ", ".join(parts) + "}"
 
 
@@ -93,7 +100,7 @@ class Compiler:
         if stype == "input":
             text = str(step.get("text") or "")
             # 非 ASCII 由宿主 input 明确报错（P2 提供 unicode 输入链）
-            return f"input(__resolveText({_js(text)}, {seq}, dfm.roundNo()));"
+            return f"input(__resolveText({_js(text)}, __iterNo, dfm.roundNo()));"
 
         if stype == "installApk":
             apk = str(step.get("apkName", "")).strip()
@@ -155,14 +162,23 @@ class Compiler:
 
         if stype == "tts":
             text = str(step.get("text", ""))
-            return f"speak(__resolveText({_js(text)}, {seq}, dfm.roundNo()).trim());"
+            return f"speak(__resolveText({_js(text)}, __iterNo, dfm.roundNo()).trim());"
 
         if stype == "accClick":
             # v2.15：单次调用、找不到直接失败（id 精确；text/desc 精确相等或通配符
             # * ? [abc] {a,b}，匹配在设备端 0x0D 完成）。不再多轮降级/坐标兑底。
+            # v2.17：可选 index（第 N 个命中，0=首个、负数倒数）、withinId（容器子树内匹配）。
+            # v2.18：index 支持文本与关键字（如 {执行次数}），数字/整数字符串/关键字
+            # 一律经 __accIdx 运行期展开（设备端 JsEngine 宿主兼容数字 index）。
             spec = {k: str(step.get(k, "") or "").strip() for k in ("id", "text", "desc")}
             if not any(spec.values()):
                 raise CompileError("accClick 步骤需至少填写 id/text/desc 一项")
+            _idx = step.get("index", 0)
+            if _idx is not None and str(_idx).strip() != "":
+                spec["index"] = f"__accIdx({_js(str(_idx).strip())})"
+            _within = str(step.get("withinId", "") or "").strip()
+            if _within:
+                spec["withinId"] = _within
             return ("var r = accClick(" + _js_obj(spec) + ");"
                     "if (r === undefined) throw new Error("
                     "'无障碍点击失败: 未找到匹配节点（精确/通配符），请检查页面或改用通配符');")
@@ -170,6 +186,11 @@ class Compiler:
         if stype == "sleep":
             seconds = float(step.get("seconds", 1) or 1)
             return f"sleep({int(seconds * 1000)});"
+
+        if stype == "wait":
+            # 主动等待：毫秒级，设备端 sleep(ms) 本身可被 0x14 中断
+            ms = int(step.get("ms", 1000) or 1000)
+            return f"sleep({max(0, ms)});"
 
         if stype == "shell":
             cmd = str(step.get("command", "")).strip()
@@ -228,11 +249,20 @@ class Compiler:
             spec = {k: str(step.get(k, "") or "").strip() for k in ("id", "text", "desc")}
             if not any(spec.values()):
                 raise CompileError("无障碍点击条件需至少填写 id/text/desc 一项")
+            _idx = step.get("index", 0)
+            if _idx is not None and str(_idx).strip() != "":
+                spec["index"] = f"__accIdx({_js(str(_idx).strip())})"
+            _within = str(step.get("withinId", "") or "").strip()
+            if _within:
+                spec["withinId"] = _within
             expr = f"(accClick({_js_obj(spec)}) !== undefined)"
         elif kind == "accExists":
             spec = {k: str(step.get(k, "") or "").strip() for k in ("id", "text", "desc")}
             if not any(spec.values()):
                 raise CompileError("无障碍组件判断需至少填写 id/text/desc 一项")
+            _within = str(step.get("withinId", "") or "").strip()
+            if _within:
+                spec["withinId"] = _within
             expr = f"accExists({_js_obj(spec)})"
         elif kind == "template":
             tpl = str(step.get("template", "") or "").strip()
@@ -409,6 +439,12 @@ function __resolveText(s, seq, round) { // 与 PC 端 _resolve_step_text 同语�
     return out;
   });
 }
+var __iterNo = 1; // count 循环内第几次执行（1 基；__runSteps 每次 run 前更新）
+function __accIdx(raw) { // accClick index 运行期展开：数字/整数字符串/关键字（如 {执行次数}）→ 整数（非法回退 0）
+  var s = __resolveText(raw, __iterNo, dfm.roundNo());
+  var n = typeof s === 'number' ? s : parseInt(String(s).trim(), 10);
+  return isNaN(n) ? 0 : Math.trunc(n);
+}
 function __expectNoError(cmd) { // am start 失败经常 exit 0，错误只在输出里
   var sh = shell(cmd); // 默认 root：非 root uid 下 am/pm 在部分设备直接失败
   var out = String(sh.stdout || '') + String(sh.stderr || '');
@@ -472,6 +508,7 @@ function __runSteps(steps) {
     var st = steps[idx], m1 = st.meta, gotoTarget = 0;
     if (m1.type !== 'condition') dfm.log(m1.label + ': ' + m1.type);
     for (var c = 0; c < m1.count && !gotoTarget; c++) {
+      __iterNo = c + 1; // 供 __resolveText/{执行次数} 与 __accIdx 读取
       var attempt = 0, done = false, lastErr = null;
       while (attempt <= m1.retry && !gotoTarget) {
         try {

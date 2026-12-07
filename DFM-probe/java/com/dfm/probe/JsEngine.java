@@ -517,7 +517,11 @@ public class JsEngine {
             checkExit(r, "keyevent");
         }
 
-        /** 无障碍点击：{"id","text","desc"} 至少一项，行为与 0x0D 一致。 */
+        /**
+         * 无障碍点击：{"id","text","desc"} 至少一项，行为与 0x0D 一致。
+         * v2.17 可选：index（第 N 个命中，0=首个、负数倒数）、withinId（容器 resource-id，只在容器子树内匹配）。
+         * 失败（未找到/序号越界/容器未找到）返回 undefined，与旧版兼容。
+         */
         public static Object accClick(Object spec) throws Exception {
             if (!(spec instanceof Scriptable)) {
                 throw new Exception("accClick 参数必须是 {id/text/desc} 对象");
@@ -527,6 +531,13 @@ public class JsEngine {
             req.put("id", strProp(s, "id"));
             req.put("text", strProp(s, "text"));
             req.put("desc", strProp(s, "desc"));
+            req.put("withinId", strProp(s, "withinId"));
+            Object idxVal = ScriptableObject.getProperty(s, "index");
+            int index = 0;
+            if (idxVal != ScriptableObject.NOT_FOUND && idxVal != Context.getUndefinedValue()) {
+                index = (int) Context.toNumber(idxVal);
+            }
+            req.put("index", index);
             JSONObject res = bridge().probe.accessibilityClick(req);
             boolean clicked = res.optInt("code", 500) == 200;
             return clicked ? res.opt("data") : Context.getUndefinedValue();
@@ -535,6 +546,7 @@ public class JsEngine {
         /**
          * 无障碍组件存在判断（对齐 PC 端 accExists 条件，0x0C 树查找，只查不点）：
          * {"id","text","desc"} 至少一项；存在返回 true，不存在/未启用返回 false。
+         * v2.17 可选 withinId（容器 resource-id）：先定位容器，再只在容器子树内判断。
          */
         public static boolean accExists(Object spec) throws Exception {
             if (!(spec instanceof Scriptable)) {
@@ -544,6 +556,7 @@ public class JsEngine {
             String id = strProp(s, "id");
             String text = strProp(s, "text");
             String desc = strProp(s, "desc");
+            String withinId = strProp(s, "withinId");
             if (id.isEmpty() && text.isEmpty() && desc.isEmpty()) {
                 throw new Exception("accExists 需至少填写 id/text/desc 一项");
             }
@@ -554,7 +567,37 @@ public class JsEngine {
                 return false;
             }
             JSONObject root = res.optJSONObject("data").optJSONObject("root");
-            return root != null && treeFind(root, id, text, desc);
+            if (root == null) {
+                return false;
+            }
+            if (!withinId.isEmpty()) {
+                JSONObject container = treeFindContainer(root, withinId);
+                if (container == null) {
+                    return false;
+                }
+                root = container;
+            }
+            return treeFind(root, id, text, desc);
+        }
+
+        /** 树 JSON 中查找第一个 id 精确匹配的容器节点（v2.17 withinId 范围限定）；找不到返回 null。 */
+        private static JSONObject treeFindContainer(JSONObject node, String withinId) {
+            if (withinId.equals(node.optString("id", ""))) {
+                return node;
+            }
+            org.json.JSONArray children = node.optJSONArray("children");
+            if (children != null) {
+                for (int i = 0; i < children.length(); i++) {
+                    JSONObject c = children.optJSONObject(i);
+                    if (c != null) {
+                        JSONObject hit = treeFindContainer(c, withinId);
+                        if (hit != null) {
+                            return hit;
+                        }
+                    }
+                }
+            }
+            return null;
         }
 
         /** 与 PC 端 _acc_tree_find 同语义：id 精确、text/desc 包含，填了的同时满足。 */
@@ -871,23 +914,36 @@ public class JsEngine {
         private static void gesture(int x1, int y1, int x2, int y2, int durationMs) throws Exception {
             // 优先无障碍手势 dispatchGestureStroke（API 24+，无需 root、与真人触摸一致）；
             // 无障碍服务未启用或派发失败时回退 root input（兼容老设备）。
+            // 录制回放可能出现越界坐标（如滑出屏外的负值）：GestureDescription 的 Path
+            // 不接受负坐标（Path bounds must not be negative），而 input 命令容忍，
+            // 故统一钳制到屏幕边界（滑出屏外的语义即滑到边缘），并在构建 Path 失败时回退。
             DfmAccessibilityService svc = DfmAccessibilityService.instance();
             if (svc != null) {
-                Path path = new Path();
-                if (x1 == x2 && y1 == y2) {
-                    path.moveTo(x1, y1);
-                } else {
-                    path.moveTo(x1, y1);
-                    path.lineTo(x2, y2);
+                try {
+                    int[] wh = bridge().currentScreenSize();
+                    int maxW = Math.max(0, wh[0] - 1), maxH = Math.max(0, wh[1] - 1);
+                    x1 = Math.min(Math.max(x1, 0), maxW);
+                    y1 = Math.min(Math.max(y1, 0), maxH);
+                    x2 = Math.min(Math.max(x2, 0), maxW);
+                    y2 = Math.min(Math.max(y2, 0), maxH);
+                    Path path = new Path();
+                    if (x1 == x2 && y1 == y2) {
+                        path.moveTo(x1, y1);
+                    } else {
+                        path.moveTo(x1, y1);
+                        path.lineTo(x2, y2);
+                    }
+                    if (svc.dispatchGestureStroke(path, 0, Math.max(1, durationMs))) {
+                        // dispatchGesture 异步受理：等待手势完成（时长 + 余量），
+                        // 保证脚本节奏与 PC 引擎 input 版一致，也避免连发手势被系统丢弃
+                        Thread.sleep(Math.min(60000, durationMs) + 80);
+                        return;
+                    }
+                    engineLog(bridge().logsRef, 0, "log", true,
+                            "无障碍手势派发失败，回退 root input");
+                } catch (IllegalArgumentException e) {
+                    Log.w(TAG, "gesture path invalid, fallback to input: " + e);
                 }
-                if (svc.dispatchGestureStroke(path, 0, Math.max(1, durationMs))) {
-                    // dispatchGesture 异步受理：等待手势完成（时长 + 余量），
-                    // 保证脚本节奏与 PC 引擎 input 版一致，也避免连发手势被系统丢弃
-                    Thread.sleep(Math.min(60000, durationMs) + 80);
-                    return;
-                }
-                engineLog(bridge().logsRef, 0, "log", true,
-                        "无障碍手势派发失败，回退 root input");
             }
             ShellOut r;
             if (x1 == x2 && y1 == y2 && durationMs <= 150) {

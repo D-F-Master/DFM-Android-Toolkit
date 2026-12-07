@@ -1,11 +1,16 @@
 package com.dfm.probe;
 
 import android.accessibilityservice.AccessibilityService;
+import android.accessibilityservice.AccessibilityServiceInfo;
 import android.accessibilityservice.GestureDescription;
 import android.graphics.Path;
 import android.os.Build;
 import android.util.Log;
 import android.view.accessibility.AccessibilityEvent;
+import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.accessibility.AccessibilityWindowInfo;
+
+import java.util.List;
 
 /**
  * 无障碍服务：在系统无障碍设置里手动启用后常驻，供 0x0C 读取当前活动窗口组件树。
@@ -24,6 +29,13 @@ public class DfmAccessibilityService extends AccessibilityService {
     @Override
     protected void onServiceConnected() {
         super.onServiceConnected();
+        // 拿到所有交互窗口（含弹窗/对话框）的读取权限：不加此 flag，getWindows() 返回空/只有活动窗口，
+        // 弹窗类内容（独立窗口）无法被 0x0C 组件树覆盖
+        AccessibilityServiceInfo info = getServiceInfo();
+        if (info != null) {
+            info.flags |= AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS;
+            setServiceInfo(info);
+        }
         sInstance = this;
         Log.i(TAG, "accessibility service connected");
     }
@@ -80,5 +92,56 @@ public class DfmAccessibilityService extends AccessibilityService {
         GestureDescription.Builder builder = new GestureDescription.Builder();
         builder.addStroke(new GestureDescription.StrokeDescription(path, startTimeMs, durationMs));
         return dispatchGesture(builder.build(), null, null);
+    }
+
+    /**
+     * 取当前屏幕最顶层应用窗口的根节点。
+     *
+     * 与 getRootInActiveWindow() 的区别：后者只返回焦点所在的"活动窗口"，当屏幕上有
+     * 独立窗口型弹窗（对话框 Activity、系统对话框、悬浮窗等）时，焦点可能仍留在被遮挡的
+     * 主窗口上，导致弹窗内容抓不到。此方法在 flagRetrieveInteractiveWindows 开启后
+     * 遍历 getWindows()，按窗口分层与焦点状态优先取最上层应用窗口；无可用窗口时
+     * 回退 getRootInActiveWindow()。
+     */
+    AccessibilityNodeInfo topWindowRoot() {
+        AccessibilityNodeInfo active = getRootInActiveWindow();
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) {
+            return active;
+        }
+        try {
+            List<AccessibilityWindowInfo> windows = getWindows();
+            if (windows == null || windows.isEmpty()) {
+                return active;
+            }
+            // getWindows() 按图层从低到高返回，取最后一个应用类型窗口（最顶层）；
+            // 系统窗口（状态栏/导航栏/输入法）跳过，避免树里全是系统控件
+            AccessibilityNodeInfo bestRoot = null;
+            for (int i = windows.size() - 1; i >= 0; i--) {
+                AccessibilityWindowInfo w = windows.get(i);
+                try {
+                    if (w.getType() != AccessibilityWindowInfo.TYPE_APPLICATION) {
+                        continue;
+                    }
+                    AccessibilityNodeInfo r = w.getRoot();
+                    if (r == null) {
+                        continue;
+                    }
+                    bestRoot = r;
+                    break;
+                } finally {
+                    w.recycle();
+                }
+            }
+            if (bestRoot != null) {
+                if (active != null) {
+                    // 最顶层应用窗口已拿到，活动窗口根不再使用（即便同包名，窗口层级已给出最顶层）
+                    active.recycle();
+                }
+                return bestRoot;
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "topWindowRoot fallback to active window: " + e);
+        }
+        return active;
     }
 }

@@ -63,6 +63,34 @@
 > v2.15 无障碍点击匹配规则变更：`0x0D` 的 `text`/`desc` 由包含匹配改为精确相等 + 通配符
 > （`*` `?` `[abc]` `{a,b}`，整串匹配），找不到节点直接 `404`；PC 端 `accClick` 步骤
 > 多轮降级与坐标兑底删除（见 `3.10`）。
+> v2.16 无障碍组件树窗口源变更：`0x0C`/`0x0D` 由 `getRootInActiveWindow()`（焦点活动窗口，
+> 弹窗型独立窗口盖在主窗口上时焦点仍留在主窗口，导致弹窗内容抓不到）改为 `topWindowRoot()`
+> ——遍历 `getWindows()` 取**最顶层应用窗口**（无障碍服务开启
+> `flagRetrieveInteractiveWindows`，XML 与 `onServiceConnected()` 双保险）；无可用窗口回退
+> 旧逻辑。弹窗/对话框内容现在可被抓到与点击（已在真机验证）。
+> v2.17 无障碍点击新增重名控件定位三参数（`0x0D` 请求与应答、`0x0C` 树查找同步支持）：
+> `index`（同条件命中多个节点时取第 N 个，`0`=首个、负数倒数 `-1`=最后一个，缺省 `0` 完全兼容旧行为）、
+> `withinId`（可选容器 resource-id，先定位容器节点再只在容器子树内匹配，容器不存在回 `404`），
+> 应答 `data` 新增 `matchCount`（本次条件命中总数，歧义检测用）；另新增 `dryRun`
+> 调试参数（只定位计数不点击，返回 `targetBounds`）。典型场景：列表页 N 张菜品卡共用
+> `…:id/add`，用 `index` 定点、`withinId` 圈定弹窗/容器范围（见 `3.10`）。
+> v2.18 `index` 支持文本与关键字（APK 无改动，展开在 PC 端/设备端 JS 引擎完成）：
+> 脚本步骤/条件的「命中序号」可填整数、整数字符串（`"2"`、`"-1"`）或含关键字文本
+> （如 `{执行次数}`、`{执行轮数}`），随执行进度递增（典型：配合执行次数=12 逐个点击
+> 列表项）；非法值回退 `0`。JS 宿主函数 `accClick` 的 `index` 同样支持关键字
+> （设备端运行期 `__accIdx` 展开；直发 `0x0D` 帧仍要求数字）。
+> v2.20 兼容性修复三则：① `0x09` 截屏 `su` 兜底增强——部分固件（高通 msm8953）的
+> `su` 只支持 `su <uid> <cmd>` 形式（不支持 `-c`），且 `/dev` 下 root 产物 `0644`
+> 应用读不了；改为 root 截到 `/dev` 后由 root 拷进应用外部目录并 `chmod 666` 再改名，
+> 应用直接可读。若设备 SELinux 连 `untrusted_app` 域执行 `su` 都拦截（如该固件
+> `su_exec` 仅对 `shell` 域开放），设备端两条路线均不可用——此时 `DFM-service`
+> `/api/probe/capture` 自动改用 PC 端 `adb exec-out screencap -p` 兑底（`via:"adb"`，
+> PNG base64 直接放进应答，见 `3.6`）。② 设备端 JS 手势坐标钳制——录制回放跨分辨率
+> （横屏录制竖屏回放）可能出现负坐标，无障碍手势 `Path` 不接受负坐标（抛
+> `Path bounds must not be negative`）；`tap/swipe/longpress` 坐标先钳制到屏幕边界
+> （滑出屏外的语义即滑到边缘），`Path` 构建仍失败时回退 root `input`。③ 404 报错
+> 附前台标识——`0x0D` 找不到节点/容器/序号越界的 404 文案末尾追加
+> `（当前前台: <topActivity>）`，一眼看出点的时候界面不在目标页。
 
 ---
 
@@ -209,8 +237,8 @@ ACK 帧为 `AA 55 <同帧序> 00 00 06 <crc_lo> <crc_hi>`（空数据区，`Prob
 | `0x09` | CMD_SCREENSHOT | PC→设备 | `{}` | `screencap` 截屏存设备端，返回文件路径；应答帧 `0x89`（见「3.6」） |
 | `0x0A` | CMD_CAMERA | PC→设备 | `{}` 或 `{"cameraId":"0"}` | camera2 无预览拍照存设备端；应答帧 `0x8A`（见「3.7」） |
 | `0x0B` | CMD_ACCESSIBILITY_SETTINGS | PC→设备 | `{}` | 检测无障碍服务：未启用时跳转系统设置页；应答帧 `0x8B`，`data` 为 `{enabled,started}`（见「3.8」） |
-| `0x0C` | CMD_ACCESSIBILITY_TREE | PC→设备 | `{}` | 返回无障碍服务采集的当前窗口组件树；应答帧 `0x8C`，`data` 为 `{package,nodeCount,truncated,root}`（见「3.9」） |
-| `0x0D` | CMD_ACCESSIBILITY_CLICK | PC→设备 | `{"id":"","text":"","desc":""}`（至少一项） | 按条件匹配节点并执行 ACTION_CLICK（v2.15：id 精确；text/desc 精确或通配符整串匹配，找不到直接 404 不再坐标兜底；不可点击节点回溯可点击祖先）；应答帧 `0x8D`，`data` 为 `{clicked,id,text,desc}`（见「3.10」） |
+| `0x0C` | CMD_ACCESSIBILITY_TREE | PC→设备 | `{}` | 返回无障碍服务采集的最顶层应用窗口组件树（v2.16，含弹窗；无可用窗口回退活动窗口）；应答帧 `0x8C`，`data` 为 `{package,nodeCount,truncated,root}`（见「3.9」） |
+| `0x0D` | CMD_ACCESSIBILITY_CLICK | PC→设备 | `{"id":"","text":"","desc":""}`（至少一项）+ 可选 `index`/`withinId`/`dryRun`（v2.17） | 按条件匹配节点并执行 ACTION_CLICK（窗口源 v2.16 起为最顶层应用窗口含弹窗，同 `0x0C`；v2.15：id 精确；text/desc 精确或通配符整串匹配，找不到直接 404 不再坐标兜底；不可点击节点回溯可点击祖先；v2.17：`index` 取第 N 个命中（负数倒数）、`withinId` 只在容器子树内匹配、`dryRun` 只定位不点击）；应答帧 `0x8D`，`data` 为 `{clicked,id,text,desc,matchCount,index[,withinId]}`（见「3.10」） |
 | `0x0E` | CMD_SCRIPT_UNZIP | PC→设备 | `{"zip":"xxx.zip"}` | 解压 `files/script_in/xxx.zip` 到 `files/script_store/xxx/`；v2.14 起仅认 `script.js`（JS 引擎）；应答帧 `0x8E`，`data` 为 `{script,format:"js",steps,files,path}`（见「3.11」「3.12」） |
 | `0x0F` | CMD_SCRIPT_LIST | PC→设备 | `{}` | 列出 `files/script_store/` 下已导入脚本（v2.14 起仅列含 `script.js` 的目录）；应答帧 `0x8F`，`data` 为 `{scripts:[{name,steps,size,importedAt,error?}]}`（见「3.11」） |
 | ~~`0x10`~~ | ~~CMD_SCRIPT_RUN~~ | — | — | **v2.14 已退役**：旧 JSON 脚本引擎删除（方案3 §5），JS 脚本统一用 `0x13` 执行；设备端收到回 `unknown cmd: 0x10` |
@@ -675,8 +703,14 @@ PC 轮询此命令字即实现「打开串口持续读」；**应答顺序** `AC
 #### 执行策略
 
 1. 先以应用身份执行 `screencap -p <path>`；
-2. 失败（退出码非 0 或文件为空）自动回退 `su 0 screencap -p <path>`（需设备已 root）；
+2. 失败（退出码非 0 或文件为空）自动回退 `su` 兜底（v2.20）：root 截到 `/dev/dfm_shot.png`
+   并 `chmod 644`，再由 root 拷进应用外部目录 `shot_su_*.png` 并 `chmod 666` 后改名。
+   兼容只支持 `su <uid> <cmd>` 形式的固件（不支持 `-c`），且应用可直接读产物；
 3. 两条路径均失败回 `500 screencap failed (direct and su)`，并清理残留空文件。
+4. **PC 端兑底（v2.20，服务端 `probe.py`）**：`/api/probe/capture` 收到 `0x09` 失败应答时，
+   自动改用 PC 端 `adb exec-out screencap -p` 重截（adb `shell` 域不受 `untrusted_app`
+   SELinux 限制）；成功则应答 `data` 改为 `{path:"adb-screencap.png", size, via:"adb", base64}`
+   ——PNG base64 直接放进应答，前端无需再按 path 读文件；仍失败才透传原错误。
 
 #### 返回参数
 
@@ -684,7 +718,7 @@ PC 轮询此命令字即实现「打开串口持续读」；**应答顺序** `AC
 | --- | --- | --- |
 | `data.path` | string | PNG 绝对路径，形如 `/sdcard/Android/data/com.dfm.probe/files/shot_yyyyMMdd_HHmmss.png` |
 | `data.size` | int | 文件字节数 |
-| `data.via` | string | `direct`（应用身份直连成功）或 `su`（回退 root 成功） |
+| `data.via` | string | `direct`（应用身份直连成功）/`su`（回退 root 成功）；走 PC 端兑底时为 `adb`，且 `data` 含 `base64` 字段（无设备端文件） |
 
 **成功响应**:
 
@@ -837,8 +871,14 @@ PC 轮询此命令字即实现「打开串口持续读」；**应答顺序** `AC
 ### 3.9 无障碍组件树 `CMD_ACCESSIBILITY_TREE (0x0C)`
 
 **响应命令字**: `0x8C`  
-**描述**: 返回无障碍服务采集的当前活动窗口组件树（`rootInActiveWindow` 递归序列化），用于 UI 结构分析。  
-**实现位置**: `ProbeService.java` 的 `accessibilityTree()` / `serializeNode()`、`DfmAccessibilityService.java`（`sInstance` 静态持有）；配置 `res/xml/accessibility_service_config.xml`（`canRetrieveWindowContent=true`）
+**描述**: 返回无障碍服务采集的**当前屏幕最顶层应用窗口**组件树（v2.16 起：遍历 `getWindows()`
+取最上层 `TYPE_APPLICATION` 窗口根节点递归序列化；无可用窗口时回退 `rootInActiveWindow`），
+用于 UI 结构分析。此前用 `rootInActiveWindow` 只能拿到焦点活动窗口，弹窗型独立窗口
+（对话框 Activity、系统弹窗等）盖在主窗口上时焦点仍留在主窗口，导致弹窗内容抓不到。  
+**实现位置**: `ProbeService.java` 的 `accessibilityTree()` / `serializeNode()`、
+`DfmAccessibilityService.java`（`sInstance` 静态持有、`topWindowRoot()`）；配置
+`res/xml/accessibility_service_config.xml`（`canRetrieveWindowContent=true`、
+`flagRetrieveInteractiveWindows`）
 
 #### 前置条件
 
@@ -911,7 +951,8 @@ PC 轮询此命令字即实现「打开串口持续读」；**应答顺序** `AC
 `AccessibilityNodeInfo.ACTION_CLICK`——真无障碍点击，不走坐标注入，可命中不可见/被遮挡控件；
 节点不支持 `ACTION_CLICK`（如纯展示控件，自身与祖先链均不可点击）时，经无障碍服务
 `dispatchGesture` 在节点 bounds 中心坐标派发 1ms 点击手势兜底（API 24+，无需 root）。  
-**实现位置**: `ProbeService.java` 的 `accessibilityClick()` / `findClickableNode()` / `nodeMatches()`；坐标兜底在 `DfmAccessibilityService.dispatchTap()`
+**实现位置**: `ProbeService.java` 的 `accessibilityClick()` / `collectClickableMatches()`（v2.17 收集式匹配，替代旧 `findClickableNode()` 首中即返）/ `resolveClickable()` / `findNodeById()` / `nodeMatches()`；坐标兜底在 `DfmAccessibilityService.dispatchTap()`  
+**窗口源（v2.16）**: 同 `0x0C`，匹配范围从「焦点活动窗口」改为「最顶层应用窗口」（`topWindowRoot()`），弹窗内的按钮/节点现在可直接命中。
 
 #### 前置条件
 
@@ -926,8 +967,11 @@ PC 轮询此命令字即实现「打开串口持续读」；**应答顺序** `AC
 | `id` | string | 否 | viewIdResourceName **精确相等**，如 `com.xxx:id/btn_ok` |
 | `text` | string | 否 | 节点文本：无通配符时**精确相等**；支持通配符（见下） |
 | `desc` | string | 否 | contentDescription：规则同 `text` |
+| `index` | int | 否 | **v2.17** 命中序号：同条件命中多个节点时取第 N 个；`0`=文档序第一个（缺省，与旧行为一致）、负数倒数（`-1`=最后一个）。越界回 `404` 并附命中数与有效范围。**v2.18** 脚本链路（PC 执行/设备端 JS）支持整数字符串与关键字文本（如 `{执行次数}`），展开后仍为数字；直发本帧必须传数字 |
+| `withinId` | string | 否 | **v2.17** 容器 resource-id（精确相等）：先按此 id 定位容器节点，再只在容器子树（含容器自身）内按 `id/text/desc` 匹配；容器不存在回 `404 withinId 容器未找到`。用于弹窗/列表容器内重名控件的范围限定。最长 200 字符 |
+| `dryRun` | bool | 否 | **v2.17** 调试参数：只匹配定位不点击，返回 `matchCount` 与目标 `targetBounds`（歧义检测/脚本调试用） |
 
-至少填一项；多项同时填写时为 AND 关系（全部满足才命中）。每项最长 200 字符。
+`id/text/desc` 至少填一项；多项同时填写时为 AND 关系（全部满足才命中）。每项最长 200 字符。
 
 #### 匹配规则（v2.15）
 
@@ -944,7 +988,16 @@ PC 轮询此命令字即实现「打开串口持续读」；**应答顺序** `AC
   - 含通配符时为**整串匹配**（pattern 须覆盖整个 value，非子串）：`*互联网*` 能命中「网络和互联网」，
     但 `互联网` 单独不能（不再是包含匹配）；
   - 通配符规则与脚本步骤输入框旁提示一致（前端 title 提示）。
-- 深度优先遍历当前窗口组件树（节点数上限 150，同 `0x0C`），返回首个满足全部已填条件的节点。
+- 深度优先遍历当前窗口组件树（节点数上限 150，同 `0x0C`），收集**全部**满足已填条件的节点
+  （v2.17 收集式匹配；去重后按文档序排列）。`matchCount` 为命中总数：
+  - 不填 `index`（或 `index=0`）点击第 1 个——与 v2.15「首中即点」行为完全一致，老脚本零影响；
+  - `index=N` 点击第 N+1 个，`index=-N` 点击倒数第 N 个；命中 0 个或越界回 `404`
+    （消息附命中数与有效范围，如「命中 12 个节点，index=99 超出范围（有效 -12 ~ 11）」）；
+  - 应答 `data.matchCount` 可用于**歧义检测**：`matchCount > 1` 说明条件不唯一，可改用更精确
+    条件/`withinId` 限定，或用 `index` 逐个定点。
+- `withinId` 范围限定（v2.17）：先按 `withinId` 精确查找容器节点（找不到回 `404`），之后
+  `id/text/desc` 匹配与 `index` 计数都只在容器子树内进行。典型用法：弹窗与主界面都有「取消」
+  按钮时，`{"text":"取消","withinId":"…:id/dialogRoot"}` 只点弹窗里的那个。
 - 命中节点自身 `clickable=false` 时，向上回溯取**最近的可点击祖先**执行点击（文本节点常包在父容器按钮内）。
 - 自身与祖先链均不可点击时**仍返回该命中节点**：先尝试 `ACTION_CLICK`（预期失败），随后经
   `dispatchGesture` 在节点 bounds 中心派发 1ms 点击手势兜底（API 24+，无需 root）。
@@ -959,6 +1012,9 @@ PC 轮询此命令字即实现「打开串口持续读」；**应答顺序** `AC
 | --- | --- | --- |
 | `data.clicked` | bool | 是否完成点击（`ACTION_CLICK` 成功或手势兜底成功均为 `true`；失败直接回错误信封） |
 | `data.id` / `data.text` / `data.desc` | string | 原样回显本次匹配条件 |
+| `data.matchCount` | int | **v2.17** 本次条件命中（去重后）的节点总数 |
+| `data.index` | int | **v2.17** 原样回显命中的序号（缺省 `0`） |
+| `data.withinId` | string | **v2.17** 请求填了容器 id 时原样回显 |
 
 **成功响应**:
 
@@ -966,7 +1022,17 @@ PC 轮询此命令字即实现「打开串口持续读」；**应答顺序** `AC
 {
   "code": 200,
   "message": "success",
-  "data": {"clicked": true, "id": "com.example.app:id/btn_ok", "text": "", "desc": ""}
+  "data": {"clicked": true, "id": "com.example.app:id/btn_ok", "text": "", "desc": "", "matchCount": 3, "index": 0}
+}
+```
+
+**v2.17 dryRun 响应**（不点击，仅定位）:
+
+```json
+{
+  "code": 200,
+  "message": "success",
+  "data": {"dryRun": true, "id": "com.example.app:id/add", "text": "", "desc": "", "matchCount": 12, "index": 2, "targetBounds": "970,376,1415,609"}
 }
 ```
 
@@ -974,6 +1040,8 @@ PC 轮询此命令字即实现「打开串口持续读」；**应答顺序** `AC
 
 ```json
 {"code": 404, "message": "无障碍树未找到节点（id=com.example.app:id/btn_ok）；请确认目标界面在前台", "data": null}
+{"code": 404, "message": "命中 12 个节点，index=99 超出范围（有效 -12 ~ 11）", "data": null}
+{"code": 404, "message": "withinId 容器未找到（id=com.example.app:id/dialogRoot）；请确认容器 resource-id 正确且界面在前台", "data": null}
 {"code": 500, "message": "节点不支持 ACTION_CLICK 且手势派发失败（clickable=false, dispatchGesture=false）", "data": null}
 {"code": 500, "message": "accessibility service not enabled (已在设备上打开无障碍设置页，请启用 DFM Probe 后重试)", "data": null}
 ```
@@ -984,6 +1052,11 @@ PC 轮询此命令字即实现「打开串口持续读」；**应答顺序** `AC
 
 `DFM-service` 端模拟脚本「无障碍点击（accClick）」步骤自动调用（`routes/script.py` 走
 `POST /api/probe/message` 传 `cmd:13`）；探针工具页可手工发 `{"deviceId":"...","cmd":13,"data":{"text":"登录"}}` 验证。
+脚本步骤与「判断」条件（accClick/accExists）均支持 `withinId`（容器）与 `index`（命中序号）配置项
+（前端 TabScript.vue 配置行「容器ID」「命中序号」；v2.18 起命中序号为文本输入，支持整数、
+整数字符串或 `{执行次数}` 等关键字，非法值回退 `0`）；设备端 JS 引擎宿主函数
+`accClick({id,text,desc,withinId,index})` 同步支持（`accExists` 支持 `withinId`；v2.18 起
+`index` 亦支持关键字文本，运行期展开），执行结果含 `matchCount` 可供 `dfm.log` 输出歧义提示。
 
 ### 3.11 设备端脚本包 `0x0E` / `0x0F`（v2.14：仅 JS 引擎，旧 JSON 引擎已退役）
 
@@ -1192,8 +1265,9 @@ canonical path 校验防路径穿越（Zip Slip）；解压后缺 `script.js` �
 #### 3.12.3 dfm 宿主函数集（全局直接可用）
 
 `tap(x,y[,duration])` / `swipe(x1,y1,x2,y2[,duration])` / `longpress(x,y[,duration])`
-（root shell `input`，坐标已按脚本视频基准自动缩放）· `input(text)`（ASCII，中文待 P2）·
-`keyevent(code)` · `accClick({id,text,desc})`（无障碍，返回信封）· `sleep(ms)`（可被 0x14 中断）·
+（优先无障碍手势 `dispatchGestureStroke`——坐标按脚本视频基准自动缩放并钳制到屏幕边界
+（v2.20，防跨分辨率回放负坐标抛 `Path bounds must not be negative`），派发失败回退 root `input`）· `input(text)`（ASCII，中文待 P2）·
+`keyevent(code)` · `accClick({id,text,desc,withinId,index})`（无障碍，返回信封；v2.17 可选 `withinId` 容器限定、`index` 命中序号，失败返回 `undefined`；v2.18 起 `index` 支持整数/整数字符串/关键字文本如 `{执行次数}`）· `sleep(ms)`（可被 0x14 中断）·
 `shell(cmd,root,timeout)`（返回 `{exit,stdout,stderr,truncated}`）· `speak(text)`（TTS）·
 `startApp(pkg[,activity])` / `stopApp(pkg)` / `installApk(name)` / `uninstallApp(pkg)` ·
 `deleteFolder(path)`（限 `/sdcard`、`/storage`）· `reboot()` · `screenSize()`（返回 `{width,height}`）·
@@ -1257,7 +1331,10 @@ canonical path 校验防路径穿越（Zip Slip）；解压后缺 `script.js` �
 - **Shell 依赖**: `0x08` 以应用身份执行时受 Android 沙箱限制，`pm` / `dumpsys` 等特权命令需
   `root: true`；设备未 root 时 `su 0 sh -c` 执行失败回非零 exit 或空输出（不视为探针错误）。
 - **截图依赖**: `0x09` 应用身份 `screencap` 在部分 ROM 上被静默拒绝（输出 0 字节），
-  已实现自动回退 `su 0 screencap -p`；设备未 root 且直连被拒时回 `500 screencap failed (direct and su)`。
+  已实现自动回退 `su` 兜底（v2.20：root 拷贝到应用目录，兼容非标准 `su`）；固件把
+  `su` 限制在 `shell` 域（`untrusted_app` 域执行即 `not found`）时设备端两条路线均失败，
+  服务端 `/api/probe/capture` 自动回退 PC 端 `adb exec-out screencap`（`via:"adb"`）；
+  adb 也不可达时才回 `500 screencap failed (direct and su)`。
 - **拍照依赖**: `0x0A` 需先由 PC 端 `pm grant com.dfm.probe android.permission.CAMERA` 授予运行时权限
   （`DFM-service` 的 `/api/probe/capture` 已自动执行）；摄像头被占用或无摄像头分别回
   `500 cmd failed` / `500 no camera on device`。
@@ -1282,6 +1359,11 @@ canonical path 校验防路径穿越（Zip Slip）；解压后缺 `script.js` �
   stopApp/installApk/uninstallApp/deleteFolder/reboot/screenSize/log/randomDigits`；
   `tap` / `swipe` / `shell` 等需 root；`accClick` / `speak` 需对应服务已启用；
   `input` 仅 ASCII（中文输入待 P2 Unicode 链路）。已真机端到端验证（见「五」）。
+  v2.17：`accClick` 支持 `{id,text,desc,withinId,index}`（`withinId` 容器限定、`index`
+  命中序号 0=首个/负数倒数，失败返回 `undefined`）；`accExists` 支持 `withinId`（容器不存在返回 false）。
+  v2.18：`accClick` 的 `index` 支持整数字符串与关键字文本（如 `{执行次数}`，运行期展开，
+  非法回退 `0`）；`{执行次数}` 改为 count 循环内第几次执行（运行期 `__iterNo`，与 PC 一致，
+  修正此前编译期常量不随 count 递增的偏差）。
 
 ---
 
@@ -1304,6 +1386,7 @@ canonical path 校验防路径穿越（Zip Slip）；解压后缺 `script.js` �
 | Shell/截图/拍照（`0x08`/`0x09`/`0x0A`） | 设备端 `build.ps1` 完整编译签名（EXIT=0，含 CAMERA 权限声明）；服务端 `probe.py` `py_compile` EXIT=0；前端 `npm run build` EXIT=0；**真机端到端通过**（rk3568_r Android 11，2026-11-15）：心跳 version 1.0、shell 应用/root 身份（`uid=10120`/`uid=0(root)`）、空白命令回 `400 command is required`、截图 `via=su` PNG 800x1280 360065 字节、拍照 GhostActivity 窗口内 JPEG 1920x1080 745384 字节（cameraId 0，文件签名与 SOF 尺寸均已核验）；`/api/probe/capture` 新端点逻辑与实测路径一致（am start → 1s → 发帧），待服务重启后走端点复测 | `.DFM_Model/logs/` 构建与编译日志、`verify_capture_e2e.ps1` / `verify_capture_msg.ps1` / `verify_camera1.ps1`（不入库） |
 | PC 侧摄像头列表 / 拍照读走即删（v2.5 补充） | **真机通过**（192.168.0.34:5555，rk3568_r Android 11，2026-11-15）：`/api/probe/cameras` 返回 2 个摄像头（0 后置 / 1 前置，1920x1080）；`kind=photo` 响应带 base64（JPEG `ffd8ffe1`）、`deleted=true`，设备端 `photo_*.jpg` 前后 `ls` 对比确认新照片已删除，历史遗留 4 张一并清理；`kind=screenshot` 仍只返回 path 且文件存在。后端 26 项边界用例 PASS / 0 FAIL，前端 `npm run build` EXIT=0 | `.DFM_Model/logs/test_probe_cameras_capture.py`、`verify_probe_capture_real.py`（不入库） |
 | JS 脚本引擎（v2.13，方案3 P0，2026-11-28） | 设备端 `build.ps1` 全通过（Rhino 1.8.1 → `classes2.dex` + i18n properties + `dfm.js`，apksigner v1/v2/v3 均 `true`）；`/d/uTools/DFM-service/routes/probe.py` 新端点 `py_compile` EXIT=0；**真机端到端通过**（202600210090，1920x1080）：`0x0E` 双格式导入（`format:js`）、`0x13` 执行 benchjs（screenSize/randomDigits/tap/shell/sleep，repeat=1/2 无跨轮状态泄漏）、`0x14` 停止 longjs（`stopping:true`、tick 0~3 后 `脚本已停止（0x14）`、durationMs≈4s、forceAbandoned=false） | 直连 TCP 测试 harness（临时脚本不入库）；测试脚本 benchjs/diag4js/longjs |
+| 无障碍点击重名定位（v2.17，2026-12-04） | **真机端到端通过**（192.168.0.35:42579，com.tencent.yolov11ncnn 主菜单，recycler\_view 下 12 个重名 `…:id/add` 卡片按钮）：直连 21104 帧协议 8/8 用例 PASS——空参回 `400 id/text/desc 至少填一项`；`dryRun` `matchCount=12`；`index=2`→`targetBounds 970,376,1415,609`（第3卡）、`index=-1`→末卡 `1435,882`、`index=-2`→倒数第2卡；`index=99`→`404 命中 12 个节点，index=99 超出范围（有效 -12 ~ 11）`；`withinId=recycler_view index=1`→第2卡 `505,376`；`withinId=tabs`（容器内无目标）→`404 未找到节点（含 withinId=…）`；`withinId=不存在`→`404 withinId 容器未找到`。服务端 `py_compile` EXIT=0、校验/编译器/归一化用例全过、前端 `npm run build` EXIT=0、`build.ps1` 打包安装成功 | 直连 TCP 测试 harness（临时脚本已删）；APK `DFMProbe.apk`（自动复制至 `DFM-service/data/apk/`） |
 
 > 除旧版 `0x03` 一次性读取已真机端到端验证（历史记录）外，上述验证均为编译、静态与帧仿真级别；
 > v2.4 串口会话（打开串口、后台持续读、循环发送、CLOSE 停线程）**未在真机端到端验证**，

@@ -238,7 +238,7 @@ INJECT_STEP_TYPES = ("tap", "swipe", "longpress", "input")
 ADB_STEP_TYPES = (
     "installApk", "deleteFolder", "startApp", "stopApp", "uninstallApp",
     "keyevent", "volume", "reboot", "tts", "accClick", "runScript",
-    "sleep", "shell", "screenshot",
+    "sleep", "wait", "shell", "screenshot",
 )
 # 视觉等待：反复截屏搜索模板图，命中才继续
 VISION_STEP_TYPES = ("waitFor",)
@@ -344,6 +344,28 @@ def _validate_steps(steps) -> str:
     return ""
 
 
+def _validate_acc_index(index, label: str, idx: int) -> str:
+    """校验 accClick 命中序号 index：允许整数/整数字符串/含关键字文本（如 {执行次数}）；非法返回错误文案"""
+    if index in (None, ""):
+        return ""
+    if isinstance(index, bool):
+        return f"第 {idx} 步的{label} index 必须为整数或含关键字文本"
+    if isinstance(index, (int, float)):
+        return "" if int(index) == index else f"第 {idx} 步的{label} index 必须为整数或含关键字文本"
+    text = str(index).strip()
+    if not text:
+        return ""
+    if "{" in text and "}" in text:  # 含关键字（{执行次数}/{执行轮数}/{n位随机数}）：执行时展开，跳过数值校验
+        return ""
+    try:
+        v = float(text)
+        if int(v) != v:
+            raise ValueError
+    except ValueError:
+        return f"第 {idx} 步的{label} index 必须为整数或含关键字文本（如 {{执行次数}}）"
+    return ""
+
+
 def _validate_adb_step(step_type: str, step: dict, idx: int) -> str:
     """校验设备动作类步骤，返回空串表示通过"""
     if step_type == "installApk":
@@ -410,6 +432,12 @@ def _validate_adb_step(step_type: str, step: dict, idx: int) -> str:
         if filled == 0:
             if step.get("x") is None or step.get("y") is None:
                 return f"第 {idx} 步的无障碍点击需填写 id/text/desc 至少一项匹配条件"
+        within = str(step.get("withinId", "") or "").strip()
+        if len(within) > 200:
+            return f"第 {idx} 步的容器匹配条件 withinId 过长（≤200 字符）"
+        _err = _validate_acc_index(step.get("index", 0), "命中序号", idx)
+        if _err:
+            return _err
         return ""
 
     if step_type == "runScript":
@@ -438,6 +466,16 @@ def _validate_adb_step(step_type: str, step: dict, idx: int) -> str:
             return f"第 {idx} 步的延时时长无效"
         if not (0 < seconds <= 3600):
             return f"第 {idx} 步的延时时长需在 0-3600 秒之间"
+        return ""
+
+    if step_type == "wait":
+        # 主动等待：毫秒级（count>1 时重复等待）
+        try:
+            ms = int(step.get("ms", 1000))
+        except (TypeError, ValueError):
+            return f"第 {idx} 步的等待时长无效"
+        if not (0 < ms <= 3600000):
+            return f"第 {idx} 步的等待时长需在 1-3600000 毫秒之间"
         return ""
 
     if step_type == "shell":
@@ -563,6 +601,12 @@ def _validate_condition_step(step: dict, idx: int, total: int) -> str:
         for label, value in (("resource-id", acc_id), ("文本", acc_text), ("内容描述", acc_desc)):
             if len(value) > 200:
                 return f"第 {idx} 步的无障碍点击条件 {label} 过长（≤200 字符）"
+        within = str(step.get("withinId", "") or "").strip()
+        if len(within) > 200:
+            return f"第 {idx} 步的无障碍点击条件 withinId 过长（≤200 字符）"
+        _err = _validate_acc_index(step.get("index", 0), "无障碍点击条件", idx)
+        if _err:
+            return _err
     elif kind == "accExists":
         # 无障碍组件存在判断：id/text/desc 至少一项，只查不点（与 accClick 同一匹配语义）
         acc_id = str(step.get("id", "") or "").strip()
@@ -573,6 +617,12 @@ def _validate_condition_step(step: dict, idx: int, total: int) -> str:
         for label, value in (("resource-id", acc_id), ("文本", acc_text), ("内容描述", acc_desc)):
             if len(value) > 200:
                 return f"第 {idx} 步的无障碍组件判断 {label} 过长（≤200 字符）"
+        within = str(step.get("withinId", "") or "").strip()
+        if len(within) > 200:
+            return f"第 {idx} 步的无障碍组件判断 withinId 过长（≤200 字符）"
+        _err = _validate_acc_index(step.get("index", 0), "无障碍组件判断", idx)
+        if _err:
+            return _err
 
     # 分支动作 = runScript 时：必须指定嵌套脚本名，且脚本文件存在
     for label in ("onTrue", "onFalse"):
@@ -645,8 +695,8 @@ def _normalize_steps(steps) -> List[dict]:
                 "count": step.get("count", 1),
             }
             for field in ("apkName", "path", "packageName", "activity", "keycode", "action", "stream", "text", "id", "desc", "x", "y",
-                          "seconds", "command", "timeout", "label", "expectOutput", "failOnError", "waitOnline", "onlineTimeout",
-                          "file", "dev", "mirror"):
+                          "seconds", "ms", "command", "timeout", "label", "expectOutput", "failOnError", "waitOnline", "onlineTimeout",
+                          "file", "dev", "mirror", "index", "withinId"):
                 if step.get(field) is not None:
                     item[field] = step.get(field)
             if step["type"] == "runScript":
@@ -665,7 +715,7 @@ def _normalize_steps(steps) -> List[dict]:
                 "interval": step.get("interval", 1000),
                 "count": 1,
             }
-            for field in ("packageName", "template", "threshold", "command", "expected", "targetTime", "timeout", "id", "text", "desc"):
+            for field in ("packageName", "template", "threshold", "command", "expected", "targetTime", "timeout", "id", "text", "desc", "index", "withinId"):
                 if step.get(field) is not None:
                     item[field] = step.get(field)
             normalized.append(item)
@@ -1411,6 +1461,20 @@ def _resolve_step_text(text: str, seq: int, round_no: int) -> str:
     return re.sub(r"\{(\d+)位随机数\}", _random_digits, text)
 
 
+def _acc_index_value(raw, seq: int, round_no: int) -> int:
+    """
+    解析 accClick 命中序号 index：支持整数/整数字符串/含关键字文本（如 {执行次数}）。
+
+    先展开 {执行次数}/{执行轮数}/{n位随机数} 关键字，再 parseInt；
+    非整数部分截断，非法值回退 0（与设备端 __accIdx 同语义）。
+    """
+    text = _resolve_step_text(str(raw if raw is not None else 0), seq, round_no)
+    try:
+        return int(float(str(text).strip()))
+    except (TypeError, ValueError):
+        return 0
+
+
 def _exec_adb_step(device_id: str, step: dict, repeat_count: int = 1, round_no: int = 1):
     """
     执行一个设备动作类步骤（走 adb 命令或探针帧，不需要 scrcpy 会话）
@@ -1517,6 +1581,12 @@ def _exec_adb_step(device_id: str, step: dict, repeat_count: int = 1, round_no: 
             _interruptible_sleep(seconds * 1000, step.get("_stop_event"), raise_on_stop=True)
             logger.info(f"[{device_id}] 固定延时 {seconds:g}s 完成")
 
+        elif stype == "wait":
+            # 主动等待步骤：毫秒级等待，只等待、不做任何设备操作
+            ms = int(step.get("ms", 1000))
+            _interruptible_sleep(ms, step.get("_stop_event"), raise_on_stop=True)
+            logger.info(f"[{device_id}] 等待 {ms}ms 完成")
+
         elif stype == "shell":
             # 自由 Shell 执行：命令直接交给设备 shell，输出整体记入日志
             cmd = str(step.get("command", "")).strip()
@@ -1565,8 +1635,13 @@ def _exec_adb_step(device_id: str, step: dict, repeat_count: int = 1, round_no: 
             _acc_desc = str(step.get("desc", "") or "").strip()
             if not (_acc_id or _acc_text or _acc_desc):
                 raise RuntimeError("无障碍点击步骤需至少填写 id/text/desc 一项")
+            _within_id = str(step.get("withinId", "") or "").strip()
+            # v2.18：index 支持文本与关键字（如 {执行次数}），随 count 循环递增定点点列表项
+            _acc_index = _acc_index_value(step.get("index", 0), i + 1, round_no)
 
-            _data = {"id": _acc_id, "text": _acc_text, "desc": _acc_desc}
+            _data = {"id": _acc_id, "text": _acc_text, "desc": _acc_desc, "index": int(_acc_index)}
+            if _within_id:
+                _data["withinId"] = _within_id
             d = run_probe(device_id, False, 0x0D, _data)
             if not d.get("connected"):
                 raise RuntimeError(f"探针通讯失败: {d.get('reason', '未知原因')}")
@@ -1757,13 +1832,33 @@ def _acc_node_matches(node: dict, acc_id: str, acc_text: str, acc_desc: str) -> 
     return True
 
 
-def _acc_tree_find(root: dict, acc_id: str, acc_text: str, acc_desc: str) -> bool:
+def _acc_tree_find_container(root: dict, within_id: str):
+    """在树 JSON 中查找第一个 id 精确等于 within_id 的容器节点（v2.17 范围限定）；找不到返回 None。"""
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            if str(node.get("id", "") or "") == within_id:
+                return node
+            stack.extend(node.get("children") or [])
+    return None
+
+
+def _acc_tree_find(root: dict, acc_id: str, acc_text: str, acc_desc: str, within_id: str = "") -> bool:
     """
     在探针 0x0C 返回的无障碍树 JSON 中深度优先查找匹配节点。
     设备端 matchWithAncestorId 的祖先组合对纯存在判断是冗余的
     （完整匹配的祖先本身也会被 DFS 访问到），故只做直接匹配即可与
     0x0D 点击保持同一命中语义。
+    v2.17：within_id 非空时先定位第一个 id 精确相等的容器节点，再只在
+    其子树（含容器自身）内匹配（与 0x0D withinId 范围限定同一语义）；
+    容器不存在时直接返回 False。
     """
+    if within_id:
+        container = _acc_tree_find_container(root, within_id)
+        if container is None:
+            return False
+        root = container
     stack = [root]
     while stack:
         node = stack.pop()
@@ -1773,12 +1868,15 @@ def _acc_tree_find(root: dict, acc_id: str, acc_text: str, acc_desc: str) -> boo
     return False
 
 
-def _eval_condition(device_id: str, step: dict, base_w: int, base_h: int, stop_event=None):
+def _eval_condition(device_id: str, step: dict, base_w: int, base_h: int, stop_event=None,
+                    seq: int = 0, round_no: int = 1):
     """
     求一次判断条件，返回 (成立?, 说明文字)
 
     appInstalled / template / shell 都是单次求值；time 会轮询设备本地时钟
     直到到点或超时（当天目标时刻已过则立即成立，不等明天）。
+    seq/round_no 供 accClick/accExists 的 index/withinId 展开关键字
+    （{执行次数}/{执行轮数}）；主循环传当前步号，分支嵌套判断无步号传 0。
     """
     from routes.vision import wait_for_template
 
@@ -1863,6 +1961,9 @@ def _eval_condition(device_id: str, step: dict, base_w: int, base_h: int, stop_e
         acc_id = str(step.get("id", "") or "").strip()
         acc_text = str(step.get("text", "") or "").strip()
         acc_desc = str(step.get("desc", "") or "").strip()
+        acc_within = str(step.get("withinId", "") or "").strip()
+        # v2.18：index 支持文本与关键字（如 {执行次数}），随判断所在循环的执行序号展开
+        acc_index = _acc_index_value(step.get("index", 0), seq, round_no)
         acc_data = {}
         if acc_id:
             acc_data["id"] = acc_id
@@ -1870,6 +1971,9 @@ def _eval_condition(device_id: str, step: dict, base_w: int, base_h: int, stop_e
             acc_data["text"] = acc_text
         if acc_desc:
             acc_data["desc"] = acc_desc
+        if acc_within:
+            acc_data["withinId"] = acc_within
+        acc_data["index"] = int(acc_index)
         d = run_probe(device_id, False, 0x0D, acc_data)
         if not d.get("connected"):
             ok = False
@@ -1878,7 +1982,15 @@ def _eval_condition(device_id: str, step: dict, base_w: int, base_h: int, stop_e
             response = d.get("response") or {}
             if isinstance(response, dict) and response.get("code") == 200:
                 ok = True
-                reason = f"无障碍点击成功（id={acc_id or '-'} text={acc_text or '-'} desc={acc_desc or '-'}）"
+                _rd = response.get("data") if isinstance(response.get("data"), dict) else {}
+                _mc = _rd.get("matchCount")
+                _idx_label = f"第 {int(acc_index)} 个" if acc_index >= 0 else f"倒数第 {int(-acc_index)} 个"
+                reason = f"无障碍点击成功（id={acc_id or '-'} text={acc_text or '-'} desc={acc_desc or '-'}"
+                if acc_within:
+                    reason += f" withinId={acc_within}"
+                if _mc is not None:
+                    reason += f"；命中 {_mc} 个，点击{_idx_label}"
+                reason += "）"
             else:
                 message = (response.get("message") if isinstance(response, dict) else None) or "设备返回异常"
                 ok = False
@@ -1891,6 +2003,7 @@ def _eval_condition(device_id: str, step: dict, base_w: int, base_h: int, stop_e
         acc_id = str(step.get("id", "") or "").strip()
         acc_text = str(step.get("text", "") or "").strip()
         acc_desc = str(step.get("desc", "") or "").strip()
+        acc_within = str(step.get("withinId", "") or "").strip()
         d = run_probe(device_id, False, 0x0C, {})
         if not d.get("connected"):
             ok = False
@@ -1902,7 +2015,9 @@ def _eval_condition(device_id: str, step: dict, base_w: int, base_h: int, stop_e
                 root = data.get("root")
                 if isinstance(root, dict):
                     cond_text = f"id={acc_id or '-'} text={acc_text or '-'} desc={acc_desc or '-'}"
-                    ok = _acc_tree_find(root, acc_id, acc_text, acc_desc)
+                    if acc_within:
+                        cond_text += f" withinId={acc_within}"
+                    ok = _acc_tree_find(root, acc_id, acc_text, acc_desc, acc_within)
                     reason = f"无障碍组件{'存在' if ok else '不存在'}（{cond_text}）"
                     # 树超过 150 节点被截断时，未命中可能是漏扫而非真不存在，明示出来
                     if not ok and data.get("truncated"):
@@ -2125,7 +2240,8 @@ def _run_script_on_device(device_id: str, script: dict, repeat: int):
                 elif stype in CONDITION_STEP_TYPES:
                     base_w = int(script.get("videoWidth") or 0) or w
                     base_h = int(script.get("videoHeight") or 0) or h
-                    ok, reason = _eval_condition(device_id, step, base_w, base_h, stop_event)
+                    ok, reason = _eval_condition(device_id, step, base_w, base_h, stop_event,
+                                                 seq=current_step_no, round_no=round_no)
                     branch = (step.get("onTrue") if ok else step.get("onFalse")) or {}
                     action = branch.get("action", "continue")
                     logger.info(f"[{device_id}] 判断步骤 step {idx + 1}: {reason} -> {action}")

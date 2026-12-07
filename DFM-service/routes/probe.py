@@ -1,3 +1,4 @@
+import base64
 import json
 import shlex
 import socket
@@ -100,6 +101,36 @@ def _next_seq(device_id: str) -> int:
         seq = (_seq_by_device.get(device_id, -1) + 1) & 0xFF
         _seq_by_device[device_id] = seq
     return seq
+
+
+def _screenshot_via_adb(device_id: str):
+    """0x09 失败后的兑底截屏：adb exec-out screencap -p 直接拿 PNG。
+
+    返回与 0x09 应答 data 同构的 dict（path/size/via/base64），失败返回 None。
+    base64 直接放进响应，前端无需再按 path 读文件（写入设备反而多余）。
+    """
+    try:
+        result = subprocess.run(
+            [get_adb_path(), "-s", device_id, "exec-out", "screencap", "-p"],
+            capture_output=True, timeout=30,
+        )
+    except Exception as e:
+        logger.warning(f"screencap adb fallback device={device_id} error: {e}")
+        return None
+    data = result.stdout or b""
+    if result.returncode != 0 or len(data) < 8 or not data.startswith(b"\x89PNG"):
+        logger.warning(
+            f"screencap adb fallback device={device_id} rc={result.returncode} "
+            f"bytes={len(data)} head={data[:8]!r}"
+        )
+        return None
+    logger.info(f"screencap adb fallback device={device_id} ok bytes={len(data)}")
+    return {
+        "path": "adb-screencap.png",
+        "size": len(data),
+        "via": "adb",
+        "base64": base64.b64encode(data).decode("ascii"),
+    }
 
 
 def _adb(device_id: str, *args: str, timeout: int = 15) -> tuple:
@@ -592,7 +623,21 @@ def probe_capture(req: ProbeCaptureRequest):
     if not device_id:
         return {"code": 400, "message": "deviceId 不能为空", "data": None}
     if req.kind == "screenshot":
-        return _result(device_id, False, CMD_SCREENSHOT, {})
+        result = _result(device_id, False, CMD_SCREENSHOT, {})
+        resp = ((result.get("data") or {}).get("response") or {})
+        if resp.get("code") == 200:
+            return result
+        # 0x09 失败兑底：部分设备（如高通 msm8953）SELinux 拦截 untrusted_app 域的
+        # screencap 与 su，probe 进程内两条路线都走不通；但 PC 端 adb（shell 域）
+        # 可以直接 screencap。此处用 adb exec-out 重截一次，直接把 PNG base64
+        # 放进响应，前端无需再按 path 读取。
+        fallback = _screenshot_via_adb(device_id)
+        if fallback is not None:
+            resp["code"] = 200
+            resp["message"] = "success (adb fallback)"
+            resp["data"] = fallback
+            return result
+        return result
     rc, out, err = _adb(device_id, "shell", "pm", "grant", PACKAGE, "android.permission.CAMERA")
     if rc != 0:
         logger.warning(f"probe pm grant CAMERA device={device_id} rc={rc} {err or out}")

@@ -266,6 +266,7 @@ const scriptStepLabel = (step: any): string => {
   if (step.type === 'reboot') return step.waitOnline === false ? '重启设备（不等上线）' : '重启设备并等待上线'
   if (step.type === 'tts') return `语音「${step.text ?? ''}」`
   if (step.type === 'sleep') return `固定延时 ${step.seconds ?? 1}s`
+  if (step.type === 'wait') return `主动等待 ${step.ms ?? 1000}ms`
   if (step.type === 'shell') return `Shell「${step.command || '（未填写命令）'}」`
   if (step.type === 'screenshot') return `截图存档${step.label ? ` ${step.label}` : ''}`
   if (step.type === 'runScript') return `执行脚本 ${step.script || '（未选择）'}${step.repeat && step.repeat > 1 ? ` ×${step.repeat} 轮` : ''}`
@@ -274,6 +275,8 @@ const scriptStepLabel = (step: any): string => {
       step.id ? `id=${step.id}` : '',
       step.text ? `text=${step.text}` : '',
       step.desc ? `desc=${step.desc}` : '',
+      step.withinId ? `in=${step.withinId}` : '',
+      step.index ? (typeof step.index === 'number' && step.index < 0 ? `#倒数${-step.index}` : `#${step.index}`) : '',
     ].filter(Boolean)
     return `无障碍点击 ${parts.join(' ') || '（未设置条件）'}`
   }
@@ -289,6 +292,8 @@ const scriptStepLabel = (step: any): string => {
         step.id ? `id=${step.id}` : '',
         step.text ? `text=${step.text}` : '',
         step.desc ? `desc=${step.desc}` : '',
+        step.withinId ? `in=${step.withinId}` : '',
+        step.index ? (typeof step.index === 'number' && step.index < 0 ? `#倒数${-step.index}` : `#${step.index}`) : '',
       ].filter(Boolean)
       return `${prefix} 无障碍点击 ${parts.join(' ') || '（未设置条件）'}`
     }
@@ -297,6 +302,7 @@ const scriptStepLabel = (step: any): string => {
         step.id ? `id=${step.id}` : '',
         step.text ? `text=${step.text}` : '',
         step.desc ? `desc=${step.desc}` : '',
+        step.withinId ? `in=${step.withinId}` : '',
       ].filter(Boolean)
       return `${prefix} 无障碍组件存在 ${parts.join(' ') || '（未设置条件）'}`
     }
@@ -414,23 +420,30 @@ const scriptOnKeyDown = async (ev: KeyboardEvent) => {
   }
 
   if (isBackspace) {
-    // 退格发给设备；录制时同步删掉步骤里最后一个字符
+    // 退格发给设备；录制时：正在合并窗口内的输入步骤→同步裁剪文本（脚本更干净）；
+    // 否则（无正在合并的输入步骤，如输入已提交/焦点已换）→记录 keyevent 67 步骤，
+    // 否则这次的退格操作在回放时会丢失（用户报过「按退格没有记录」）。
     scriptSendKey('backspace')
     if (!scriptRecording.value) return
-    // 定位被编辑的输入步骤：优先用正在合并的那一步，否则退回列表里最后一个输入步骤。
-    // 否则打完字停顿超过合并窗口（1.5s）再按退格，步骤不会变化——这在实际使用中最常见。
+    // 定位被编辑的输入步骤：仅当正在合并的那一步是输入步骤时裁剪它；
+    // 不再回退找「列表里最后一个输入步骤」——合并窗口外的退格属于设备上的独立按键操作
     let idx = scriptTypingIndex
     if (
       idx < 0 ||
       !scriptSteps.value[idx] ||
       scriptSteps.value[idx].type !== 'input'
     ) {
-      idx = -1
-      for (let i = scriptSteps.value.length - 1; i >= 0; i--) {
-        if (scriptSteps.value[i].type === 'input') { idx = i; break }
+      // 没有正在合并的输入步骤 → 记录独立的退格按键步骤
+      const step = {
+        type: 'keyevent' as const,
+        keycode: 67,
+        interval: scriptOpConfig.value.tap.interval,
+        count: 1,
       }
+      scriptSteps.value.push(step)
+      showNotification(`已记录第 ${scriptSteps.value.length} 步：${scriptStepLabel(step)}`, 'info')
+      return
     }
-    if (idx < 0) return
     const target = scriptSteps.value[idx]
     target.text = (target.text || '').slice(0, -1)
     // 把删除后的这一步继续接回合并窗口，后续输入仍追加到它后面

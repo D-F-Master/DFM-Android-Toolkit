@@ -38,6 +38,7 @@ import android.util.Log;
 import android.util.Size;
 import android.view.InputDevice;
 import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.accessibility.AccessibilityWindowInfo;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -59,10 +60,13 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.Charset;
 import java.text.SimpleDateFormat;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
@@ -959,46 +963,31 @@ public class ProbeService extends Service {
         String via;
         if (runCapture(new String[]{"screencap", "-p", path}, 20000) && out.length() > 0) {
             via = "direct";
-        } else if (runCapture(new String[]{"sh", "-c",
-                // 经 stdin-su sh -p 提权（同 runSuScript）；euid=0 无 capability 写不了应用
-                // 0700 的 filesDir，先写到 /dev 再拷回
-                "su 0 sh -p -c 'screencap -p /dev/dfm_shot.png && chmod 644 /dev/dfm_shot.png'"}, 20000)
-                && copyDevShot(out)) {
-            via = "su";
         } else {
             out.delete();
-            throw new Exception("screencap failed (direct and su)");
+            File tmp = new File(dir, "shot_su_"
+                    + new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date()) + ".png");
+            // 经 stdin-su sh -p 提权（同 runSuScript）；euid=0 无 capability 写不了应用
+            // 0700 的 filesDir，先写到 /dev，再由 root 拷进应用外部目录并放开读权限。
+            // 部分固件（如高通 msm8953）的 su 只支持 "su <uid> <cmd>" 形式，不支持 -c；
+            // 且 /dev 下 root 产物 0644 时普通应用读不了，必须拷到 sdcard 应用目录。
+            boolean suOk = runCapture(new String[]{"sh", "-c",
+                    "su 0 sh -p -c 'screencap -p /dev/dfm_shot.png && chmod 644 /dev/dfm_shot.png "
+                            + "&& cp /dev/dfm_shot.png " + tmp.getAbsolutePath()
+                            + " && chmod 666 " + tmp.getAbsolutePath() + "'"}, 20000);
+            if (suOk && tmp.length() > 0 && tmp.renameTo(out)) {
+                via = "su";
+            } else {
+                tmp.delete();
+                out.delete();
+                throw new Exception("screencap failed (direct and su)");
+            }
         }
         JSONObject data = new JSONObject();
         data.put("path", path);
         data.put("size", out.length());
         data.put("via", via);
         return data;
-    }
-
-    /** 把 /dev/dfm_shot.png（euid=0 截屏产物，0644）拷回应用目录，成功返回 true。 */
-    private boolean copyDevShot(File dst) {
-        try {
-            File dev = new File("/dev/dfm_shot.png");
-            if (!dev.isFile() || dev.length() == 0) return false;
-            FileInputStream is = new FileInputStream(dev);
-            try {
-                FileOutputStream os = new FileOutputStream(dst);
-                try {
-                    byte[] buf = new byte[8192];
-                    int n;
-                    while ((n = is.read(buf)) > 0) os.write(buf, 0, n);
-                } finally {
-                    os.close();
-                }
-            } finally {
-                is.close();
-            }
-            dev.delete();
-            return dst.length() > 0;
-        } catch (Exception e) {
-            return false;
-        }
     }
 
     /** 启动截屏进程，静默排干输出防管道堵塞，超时强杀；退出码非 0 视为失败。 */
@@ -1249,7 +1238,7 @@ public class ProbeService extends Service {
         return data;
     }
 
-    /** CMD_ACCESSIBILITY_TREE (0x0C)：返回当前活动窗口组件树（需无障碍服务已启用）；未启用时保底拉起设置页并回明确应答。 */
+    /** CMD_ACCESSIBILITY_TREE (0x0C)：返回当前屏幕最顶层应用窗口组件树（需无障碍服务已启用）；未启用时保底拉起设置页并回明确应答。 */
     JSONObject accessibilityTree() throws Exception {
         DfmAccessibilityService svc = DfmAccessibilityService.instance();
         if (svc == null) {
@@ -1257,7 +1246,7 @@ public class ProbeService extends Service {
             openAccessibilitySettings();
             return fail(500, "accessibility service not enabled (已在设备上打开无障碍设置页，请启用 DFM Probe 后重试)");
         }
-        AccessibilityNodeInfo root = svc.getRootInActiveWindow();
+        AccessibilityNodeInfo root = svc.topWindowRoot();
         if (root == null) {
             return fail(500, "no active window for accessibility");
         }
@@ -1272,34 +1261,88 @@ public class ProbeService extends Service {
         return ok(data);
     }
 
-    /** CMD_ACCESSIBILITY_CLICK (0x0D)：按 id/text/desc 匹配节点并对其执行 ACTION_CLICK（无障碍点击，不依赖坐标）。 */
+    /**
+     * CMD_ACCESSIBILITY_CLICK (0x0D)：按 id/text/desc 匹配节点并对其执行 ACTION_CLICK（无障碍点击，不依赖坐标）。
+     * v2.17 新增可选参数：
+     *   withinId — 容器 resource-id：先定位该容器节点，再只在容器子树（含容器自身）内匹配，
+     *              应对同屏多处重复 id/text（列表项、弹窗与主界面同名按钮）；容器未找到 → 404。
+     *   index    — 第 N 个命中（0=第一个，与旧版取首个一致；负数=倒数第 N 个）；
+     *              应答 data 新增 matchCount（命中总数）与 index 回显，便于歧义检测与逐个点击。
+     */
     JSONObject accessibilityClick(JSONObject req) throws Exception {
         String id = req.optString("id", "").trim();
         String text = req.optString("text", "").trim();
         String desc = req.optString("desc", "").trim();
+        String withinId = req.optString("withinId", "").trim();
         if (id.isEmpty() && text.isEmpty() && desc.isEmpty()) {
             return fail(400, "id/text/desc 至少填一项");
         }
-        if (id.length() > 200 || text.length() > 200 || desc.length() > 200) {
-            return fail(400, "id/text/desc 每项最长 200 字符");
+        if (id.length() > 200 || text.length() > 200 || desc.length() > 200 || withinId.length() > 200) {
+            return fail(400, "id/text/desc/withinId 每项最长 200 字符");
         }
+        int index = req.optInt("index", 0);
+        // v2.17 dryRun：只定位计数不点击，用于歧义检测/脚本调试
+        boolean dryRun = req.optBoolean("dryRun", false);
         DfmAccessibilityService svc = DfmAccessibilityService.instance();
         if (svc == null) {
             // 保底：无障碍权限缺失时直接把设置页拉到前台
             openAccessibilitySettings();
             return fail(500, "accessibility service not enabled (已在设备上打开无障碍设置页，请启用 DFM Probe 后重试)");
         }
-        AccessibilityNodeInfo root = svc.getRootInActiveWindow();
+        AccessibilityNodeInfo root = svc.topWindowRoot();
         if (root == null) {
             return fail(500, "no active window for accessibility");
         }
-        AccessibilityNodeInfo target = findClickableNode(root, id, text, desc, new AtomicInteger(0));
-        if (target == null) {
+        AccessibilityNodeInfo scope = root;
+        if (!withinId.isEmpty()) {
+            scope = findNodeById(root, withinId, new AtomicInteger(0));
+            if (scope == null) {
+                return fail(404, "withinId 容器未找到（id=" + withinId + "）；请确认容器 resource-id 正确且界面在前台");
+            }
+        }
+        List<AccessibilityNodeInfo> hits = new ArrayList<>();
+        collectClickableMatches(scope, id, text, desc, hits,
+                new HashSet<String>(), new HashSet<AccessibilityNodeInfo>(), new AtomicInteger(0));
+        int matchCount = hits.size();
+        if (matchCount == 0 || index >= matchCount || index < -matchCount) {
+            for (AccessibilityNodeInfo n : hits) {
+                n.recycle();
+            }
             StringBuilder cond = new StringBuilder();
             if (!id.isEmpty()) cond.append("id=").append(id).append(' ');
             if (!text.isEmpty()) cond.append("text=").append(text).append(' ');
-            if (!desc.isEmpty()) cond.append("desc=").append(desc);
-            return fail(404, "无障碍树未找到节点（" + cond.toString().trim() + "）；请确认目标界面在前台");
+            if (!desc.isEmpty()) cond.append("desc=").append(desc).append(' ');
+            if (!withinId.isEmpty()) cond.append("withinId=").append(withinId);
+            if (matchCount == 0) {
+                return fail(404, "无障碍树未找到节点（" + cond.toString().trim() + "）；请确认目标界面在前台");
+            }
+            return fail(404, "命中 " + matchCount + " 个节点，index=" + index
+                    + " 超出范围（有效 -" + matchCount + " ~ " + (matchCount - 1) + "）");
+        }
+        AccessibilityNodeInfo target = hits.get(index >= 0 ? index : matchCount + index);
+        if (dryRun) {
+            Rect rr = new Rect();
+            target.getBoundsInScreen(rr);
+            for (AccessibilityNodeInfo n : hits) {
+                n.recycle();
+            }
+            JSONObject dd = new JSONObject();
+            dd.put("dryRun", true);
+            dd.put("id", id);
+            dd.put("text", text);
+            dd.put("desc", desc);
+            if (!withinId.isEmpty()) {
+                dd.put("withinId", withinId);
+            }
+            dd.put("index", index);
+            dd.put("matchCount", matchCount);
+            dd.put("targetBounds", rr.left + "," + rr.top + "," + rr.right + "," + rr.bottom);
+            return ok(dd);
+        }
+        for (AccessibilityNodeInfo n : hits) {
+            if (n != target) {
+                n.recycle();
+            }
         }
         boolean clicked = target.performAction(AccessibilityNodeInfo.ACTION_CLICK);
         if (!clicked) {
@@ -1318,50 +1361,52 @@ public class ProbeService extends Service {
         data.put("id", id);
         data.put("text", text);
         data.put("desc", desc);
+        if (!withinId.isEmpty()) {
+            data.put("withinId", withinId);
+        }
+        data.put("index", index);
+        data.put("matchCount", matchCount);
         return ok(data);
     }
 
-    /** 深度优先找首个匹配节点：id 精确相等、text/desc 包含，填了的条件同时满足；命中后若自身不可点击则向上回溯最近可点击祖先。 */
-    private AccessibilityNodeInfo findClickableNode(AccessibilityNodeInfo node,
-                                                    String id, String text, String desc,
-                                                    AtomicInteger guard) {
+    /**
+     * 深度优先收集全部匹配节点的可点击目标（v2.17 重构，替代旧版「DFS 取首个命中」）：
+     * 每个匹配节点解析为可点击目标——自身可点击用自身，否则沿祖先链取最近可点击祖先，
+     * 祖先链均不可点击则取命中节点本身（外层按坐标 tap 兜底）；命中节点无 resource-id
+     * 但填了 id 时沿用 matchWithAncestorId 祖先组合匹配。按 bounds+viewId 去重并保持
+     * 文档序（index 取「第 N 个命中」的顺序依据）；retained 记录已进入结果列表的节点，
+     * 遍历回收时跳过，避免重复释放。
+     */
+    private void collectClickableMatches(AccessibilityNodeInfo node, String id, String text, String desc,
+                                         List<AccessibilityNodeInfo> out, HashSet<String> keys,
+                                         HashSet<AccessibilityNodeInfo> retained, AtomicInteger guard) {
         if (guard.incrementAndGet() > MAX_TREE_NODES) {
-            return null;
+            return;
         }
+        AccessibilityNodeInfo hit = null;
         if (nodeMatches(node, id, text, desc)) {
-            if (node.isClickable()) {
-                return node;
-            }
-            AccessibilityNodeInfo p = node.getParent();
-            while (p != null) {
-                if (p.isClickable()) {
-                    return p;
-                }
-                AccessibilityNodeInfo next = p.getParent();
-                p.recycle();
-                p = next;
-            }
-            // 自身与祖先链都不可点击：返回匹配节点本身，由外层按其坐标 tap 兜底
-            return node;
+            hit = node;
+        } else if (!id.isEmpty()) {
+            // 同节点匹配失败但填了 id：祖先组合匹配（id 由带相同 text/desc 的祖先提供）
+            hit = matchWithAncestorId(node, id, text, desc);
         }
-        // 同节点匹配失败但填了 id：尝试祖先组合匹配（id 由带相同 text/desc 的祖先提供）
-        if (!id.isEmpty()) {
-            AccessibilityNodeInfo ancestor = matchWithAncestorId(node, id, text, desc);
-            if (ancestor != null) {
-                if (ancestor.isClickable()) {
-                    return ancestor;
-                }
-                AccessibilityNodeInfo p = ancestor.getParent();
-                while (p != null) {
-                    if (p.isClickable()) {
-                        return p;
-                    }
-                    AccessibilityNodeInfo next = p.getParent();
-                    p.recycle();
-                    p = next;
-                }
-                // 祖先链不可点击：返回祖先本身（id+text/desc 命中处），由外层按坐标 tap 兜底
-                return ancestor;
+        if (hit != null) {
+            AccessibilityNodeInfo target = resolveClickable(hit);
+            // hit 本身未被保留为结果（目标为其祖先）时立即回收；hit==node 由遍历方统一 recycle
+            if (hit != target && hit != node) {
+                hit.recycle();
+            }
+            Rect r = new Rect();
+            target.getBoundsInScreen(r);
+            CharSequence tid = target.getViewIdResourceName();
+            String key = r.left + "," + r.top + "," + r.right + "," + r.bottom
+                    + "|" + (tid == null ? "" : tid.toString());
+            if (keys.add(key)) {
+                out.add(target);
+                retained.add(target);
+            } else if (target != node) {
+                // 与已收集目标重复：直接回收（node 自身由遍历方回收）
+                target.recycle();
             }
         }
         for (int i = 0; i < node.getChildCount(); i++) {
@@ -1369,7 +1414,44 @@ public class ProbeService extends Service {
             if (child == null) {
                 continue;
             }
-            AccessibilityNodeInfo hit = findClickableNode(child, id, text, desc, guard);
+            collectClickableMatches(child, id, text, desc, out, keys, retained, guard);
+            if (!retained.contains(child)) {
+                child.recycle();
+            }
+        }
+    }
+
+    /** 命中节点 → 可点击目标：自身可点击用自身；否则向上取最近可点击祖先；祖先链均不可点击时返回命中节点本身（外层按坐标 tap 兜底）。 */
+    private AccessibilityNodeInfo resolveClickable(AccessibilityNodeInfo hit) {
+        if (hit.isClickable()) {
+            return hit;
+        }
+        AccessibilityNodeInfo p = hit.getParent();
+        while (p != null) {
+            if (p.isClickable()) {
+                return p;
+            }
+            AccessibilityNodeInfo next = p.getParent();
+            p.recycle();
+            p = next;
+        }
+        return hit;
+    }
+
+    /** 在子树中找第一个 viewId 精确匹配的容器节点（v2.17 withinId 范围限定用）；找不到返回 null。 */
+    private AccessibilityNodeInfo findNodeById(AccessibilityNodeInfo node, String id, AtomicInteger guard) {
+        if (guard.incrementAndGet() > MAX_TREE_NODES) {
+            return null;
+        }
+        if (id.equals(node.getViewIdResourceName())) {
+            return node;
+        }
+        for (int i = 0; i < node.getChildCount(); i++) {
+            AccessibilityNodeInfo child = node.getChild(i);
+            if (child == null) {
+                continue;
+            }
+            AccessibilityNodeInfo hit = findNodeById(child, id, guard);
             if (hit != null) {
                 if (hit != child) {
                     child.recycle();

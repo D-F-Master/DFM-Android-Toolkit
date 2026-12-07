@@ -187,7 +187,7 @@ PC 端：推送器 + 监控器（script.py 执行逻辑退役）
 - [x] P1-1 编译器骨架：steps JSON → script.js（模板 + dfm.js 运行库拼接），头部写入 apiVersion/videoWidth/videoHeight 元数据 ✅ script_compiler.py（SUPPORTED 17 种，__RUNTIME 运行时拼接，apiVersion/videoWidth/Height 写入 metadata.json）
 - [x] P1-2 编译全部 17 种步骤类型（注入类 4 种走 dfm.js，ADB 类走设备端 shell/am/pm，TTS/camReplace/camRestore 设备端直调） ✅ 注入 4 种走 dfm 宿主函数，ADB 类走 shell/am/pm（startApp 先查安装、deleteFolder 限用户区、音量 service call audio），tts/accClick 设备端直调；waitFor 走设备端模板匹配
 - [x] P1-3 condition 分支（appInstalled/shell/time/accClick/accExists + negate）与 goto/stop/fail 语义翻译成 JS 控制流 ✅ appInstalled/shell/time/accClick/accExists/template + negate 全部编译为 JS 表达式；goto（1 基 + MAX_JUMPS 100）/stop/fail 语义与 PC 引擎一致
-- [x] P1-4 变量展开：{执行次数}/{执行轮数}/{N位随机数} 在编译期或运行期处理，与现有 _resolve_step_text 行为一致 ✅ __resolveText 运行期展开 {执行次数}/{执行轮数}/{N位随机数}（1..18 位），语义对齐 script.py:_resolve_step_text
+- [x] P1-4 变量展开：{执行次数}/{执行轮数}/{N位随机数} 在编译期或运行期处理，与现有 _resolve_step_text 行为一致 ✅ __resolveText 运行期展开 {执行次数}/{执行轮数}/{N位随机数}（1..18 位），语义对齐 script.py:_resolve_step_text；v2.18 起 {执行次数} 取 count 循环内第几次执行（运行期全局 __iterNo，__runSteps 每次 run 前更新，与 PC 传 i+1 对齐；分支子步骤取全局缺省 1），accClick 命中序号 index 亦经 __accIdx 运行期展开（支持整数字符串/关键字文本，非法回退 0）
 - [x] P1-5 count/interval/retry 步骤级循环语义对齐 ✅ __runSteps 包装 count/interval/retry（retryInterval 默认 2000 封顶 600000，重试 attempts=retries+1），停止即时中断
 - [x] P1-6 runScript 嵌套调用与深度上限 ✅ 编译期内联子脚本（深度上限 3，防递归），独立 idx/jumps；嵌套脚本不存在时明确报错
 - [x] P1-7 前端执行链路切换：模拟脚本页 ▶ 执行/单步执行改为 编译→推送→监控→日志流，保留原入口与提示语 ✅ TabScript.vue 执行/重复按钮走 /api/device/script/run-js-steps（编译失败含"编译/不支持"自动回退 PC 引擎 run-steps 并提示），单步执行保留 PC 引擎，停止按钮按 lastRunEngine 选 0x14 或 stop-run
